@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createOpenAIAgentModel, streamOpenAIResponse } from "../../dist/provider/openai.js";
+import { createBuiltInProviderRegistry } from "../../dist/provider/builtins.js";
 
 const readFileTool = {
   name: "read_file",
@@ -25,10 +26,10 @@ const responseEvents = [
   'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":", Dragons"}\n\n',
 ].join("");
 
-function responseCompleted(responseId: string): string {
+function responseCompleted(responseId: string, total?: number): string {
   return `event: response.completed\ndata: ${JSON.stringify({
     type: "response.completed",
-    response: { id: responseId },
+    response: { id: responseId, ...(total === undefined ? {} : { usage: { total_tokens: total } }) },
   })}\n\n`;
 }
 
@@ -77,7 +78,7 @@ test("OpenAI agent model streams text-only responses through its callback", asyn
     [
       'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"First "}\n\n',
       'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"second."}\n\n',
-      responseCompleted("response-1"),
+      responseCompleted("response-1", 11),
     ].join(""),
     { headers: { "content-type": "text/event-stream" } },
   );
@@ -91,6 +92,7 @@ test("OpenAI agent model streams text-only responses through its callback", asyn
     }, (text) => chunks.push(text));
 
     assert.deepEqual(chunks, ["First ", "second."]);
+    assert.deepEqual(response.usage, { totalTokens: 11 });
     assert.equal(response.text, "First second.");
     assert.equal(response.textWasStreamed, true);
     assert.deepEqual(response.toolCalls, []);
@@ -99,6 +101,52 @@ test("OpenAI agent model streams text-only responses through its callback", asyn
     if (originalApiKey === undefined) delete process.env.OPENAI_API_KEY;
     else process.env.OPENAI_API_KEY = originalApiKey;
   }
+});
+
+test("OpenAI default model sends a selected image only as an image content part", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<Record<string, unknown>> = [];
+  globalThis.fetch = async (input, init) => {
+    const body = await new Request(input, init).json() as Record<string, unknown>;
+    requests.push(body);
+    return new Response(responseCompleted(`response-${requests.length}`), { headers: { "content-type": "text/event-stream" } });
+  };
+  try {
+    const model = createOpenAIAgentModel(undefined, undefined, "fixture-key");
+    assert.equal(model.acceptsImageInput, true);
+    const first = await model.respond({ task: "Describe @image(sample.png)", image: { dataUrl: "data:image/png;base64,AA==" }, tools: [], toolOutputs: [] });
+    await model.respond({ task: "Describe @image(sample.png)", previousResponseId: first.responseId, tools: [], toolOutputs: [] });
+    assert.deepEqual(requests[0]?.input, [{ role: "user", content: [
+      { type: "input_text", text: "Describe @image(sample.png)" },
+      { type: "input_image", image_url: "data:image/png;base64,AA==", detail: "low" },
+    ] }]);
+    assert.deepEqual(requests[1]?.input, []);
+    assert.deepEqual(first.continuationState, { kind: "openai-responses", previousResponseId: "response-1" });
+    assert.equal(createOpenAIAgentModel("unknown-model", undefined, "fixture-key").acceptsImageInput, undefined);
+    assert.equal(JSON.stringify(first).includes("base64"), false);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("built-in credential wrapper preserves image capability without reading credentials at selection", async () => {
+  let credentialReads = 0;
+  const registry = createBuiltInProviderRegistry({ apiKeyAuth: { async credentials() { credentialReads++; return "fixture-key"; } } });
+  const defaultModel = registry.createModel("openai-api");
+  assert.equal(defaultModel.acceptsImageInput, true);
+  assert.equal(registry.createModel("openai-api", { model: "gpt-4o" }).acceptsImageInput, true);
+  assert.equal(registry.createModel("openai-api", { model: "gpt-4.1" }).acceptsImageInput, true);
+  assert.equal(registry.createModel("openai-api", { model: "gpt-4o-mini" }).acceptsImageInput, true);
+  assert.equal(registry.createModel("openai-api", { model: "unknown-model" }).acceptsImageInput, undefined);
+  assert.equal(credentialReads, 0);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const body = await new Request(input, init).json() as { input: Array<{ content: unknown[] }> };
+    assert.equal(body.input[0]?.content?.length, 2);
+    return new Response(responseCompleted("response-wrapped"), { headers: { "content-type": "text/event-stream" } });
+  };
+  try {
+    await defaultModel.respond({ task: "describe", image: { dataUrl: "data:image/png;base64,AA==" }, tools: [], toolOutputs: [] });
+    assert.equal(credentialReads, 1);
+  } finally { globalThis.fetch = originalFetch; }
 });
 
 test("OpenAI agent model exposes a function call only after its completed stream item", async () => {

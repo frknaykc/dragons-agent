@@ -2,10 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, rmdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
-import { isSafeSkillId, readSkill, validateSkillDocument, type Skill } from "./skills.js";
+import { redactStoredText } from "./runtime-redaction.js";
+import { DEFAULT_MAX_SKILL_FILE_BYTES as MAX_BYTES, isSafeSkillId, readSkill, validateSkillDocument, type Skill } from "./skills.js";
+import { withStoreMutationLock } from "./store-mutation-lock.js";
 import type { AgentTool, ToolResult } from "./tools.js";
 
-const MAX_BYTES = 16_384;
 const DIGEST = /^[a-f0-9]{64}$/;
 const O_NOFOLLOW = constants.O_NOFOLLOW ?? 0;
 
@@ -29,24 +30,30 @@ function text(value: unknown): string {
 }
 function document(raw: unknown, id: string): Buffer {
   if (typeof raw !== "string") throw new Error("Skill content must be a Markdown document.");
-  const bytes = Buffer.from(raw, "utf8");
-  if (bytes.length > MAX_BYTES) throw new Error("Skill document exceeds the file size limit.");
+  if (Buffer.byteLength(raw, "utf8") > MAX_BYTES) throw new Error("Skill document exceeds the file size limit.");
+  if (redactStoredText(raw) !== raw) throw new Error("Credential-like or non-verbatim skill content is not accepted.");
   validateSkillDocument(raw, id);
-  return bytes;
+  return Buffer.from(raw, "utf8");
 }
 async function realDirectory(path: string): Promise<void> {
   const entry = await lstat(path);
   if (!entry.isDirectory() || entry.isSymbolicLink()) throw new Error("Skill management requires a real host-owned directory.");
 }
 async function checkedFile(path: string): Promise<string> {
-  const handle = await open(path, constants.O_RDONLY | O_NOFOLLOW);
+  const handle = await open(path, constants.O_RDONLY | O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
   try {
     const before = await handle.stat();
     if (!before.isFile() || before.nlink !== 1 || before.size > MAX_BYTES) throw new Error("Skill file must be an unlinked, bounded regular file.");
-    const bytes = await handle.readFile();
+    const bytes = Buffer.alloc(before.size + 1);
+    let used = 0;
+    while (used < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, used, bytes.length - used, used);
+      if (!bytesRead) break;
+      used += bytesRead;
+    }
     const after = await handle.stat();
-    if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.size !== bytes.length) throw new Error("Skill file changed during validation.");
-    return createHash("sha256").update(bytes).digest("hex");
+    if (before.dev !== after.dev || before.ino !== after.ino || after.nlink !== 1 || before.size !== after.size || before.size !== used) throw new Error("Skill file changed during validation.");
+    return createHash("sha256").update(bytes.subarray(0, used)).digest("hex");
   } finally { await handle.close(); }
 }
 async function newFile(path: string, bytes: Buffer): Promise<void> {
@@ -87,54 +94,64 @@ export class SkillManager {
     skillId(id);
     const bytes = document(raw, id);
     await this.rootDirectory(true);
-    const directory = join(this.root, id);
-    await mkdir(directory, { mode: 0o700 }); // Never adopt or replace an existing user skill.
-    try { await newFile(join(directory, "SKILL.md"), bytes); }
-    catch (error) { await rmdir(directory).catch(() => undefined); throw error; }
-    return this.current(id);
+    return withStoreMutationLock(this.root, ".skills.lock", async () => {
+      const directory = join(this.root, id);
+      await mkdir(directory, { mode: 0o700 }); // Never adopt or replace an existing user skill.
+      try { await newFile(join(directory, "SKILL.md"), bytes); }
+      catch (error) { await rmdir(directory).catch(() => undefined); throw error; }
+      return this.current(id);
+    });
   }
 
   async edit(id: string, raw: string, expectedDigest: string): Promise<Skill> {
     skillId(id);
     expected(expectedDigest);
     const bytes = document(raw, id);
-    const current = await this.current(id);
-    if (current.digest !== expectedDigest) throw new Error("Skill changed since it was inspected.");
-    const directory = join(this.root, id);
-    if ((await readdir(directory)).some((name) => name !== "SKILL.md")) throw new Error("Refusing to edit a skill containing other files.");
-    const temporary = join(directory, `.skill-${randomUUID()}`);
-    try { await newFile(temporary, bytes); await rename(temporary, join(directory, "SKILL.md")); }
-    finally { await unlink(temporary).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; }); }
-    return this.current(id);
+    return withStoreMutationLock(this.root, ".skills.lock", async () => {
+      const current = await this.current(id);
+      if (current.digest !== expectedDigest) throw new Error("Skill changed since it was inspected.");
+      const directory = join(this.root, id);
+      if ((await readdir(directory)).some((name) => name !== "SKILL.md")) throw new Error("Refusing to edit a skill containing other files.");
+      const temporary = join(directory, `.skill-${randomUUID()}`);
+      try { await newFile(temporary, bytes); await rename(temporary, join(directory, "SKILL.md")); }
+      finally { await unlink(temporary).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; }); }
+      return this.current(id);
+    });
   }
 
-  async archive(id: string, expectedDigest: string): Promise<string> {
+  async archive(id: string, expectedDigest: string, beforeMove?: () => Promise<void>, finalCheck?: () => void): Promise<string> {
     skillId(id);
     expected(expectedDigest);
-    const current = await this.current(id);
-    if (current.digest !== expectedDigest) throw new Error("Skill changed since it was inspected.");
-    const directory = join(this.root, id);
-    if ((await readdir(directory)).some((name) => name !== "SKILL.md")) throw new Error("Refusing to archive a skill containing other files.");
-    const archiveRoot = join(this.root, ".archive");
-    await mkdir(archiveRoot, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
-    await realDirectory(archiveRoot);
-    const idRoot = join(archiveRoot, id);
-    await mkdir(idRoot, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
-    await realDirectory(idRoot);
-    const archiveId = randomUUID();
-    await rename(directory, join(idRoot, archiveId));
-    return archiveId; // Opaque archive receipt; not an absolute path.
+    return withStoreMutationLock(this.root, ".skills.lock", async () => {
+      const current = await this.current(id);
+      if (current.digest !== expectedDigest) throw new Error("Skill changed since it was inspected.");
+      const directory = join(this.root, id);
+      if ((await readdir(directory)).some((name) => name !== "SKILL.md")) throw new Error("Refusing to archive a skill containing other files.");
+      const archiveRoot = join(this.root, ".archive");
+      await mkdir(archiveRoot, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
+      await realDirectory(archiveRoot);
+      const idRoot = join(archiveRoot, id);
+      await mkdir(idRoot, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => { if (error.code !== "EEXIST") throw error; });
+      await realDirectory(idRoot);
+      const archiveId = randomUUID();
+      if (beforeMove) await beforeMove();
+      finalCheck?.();
+      await rename(directory, join(idRoot, archiveId));
+      return archiveId; // Opaque archive receipt; not an absolute path.
+    });
   }
 
   async delete(id: string, expectedDigest: string): Promise<void> {
     skillId(id);
     expected(expectedDigest);
-    const current = await this.current(id);
-    if (current.digest !== expectedDigest) throw new Error("Skill changed since it was inspected.");
-    const directory = join(this.root, id);
-    if ((await readdir(directory)).some((name) => name !== "SKILL.md")) throw new Error("Refusing to delete a skill containing other files.");
-    await unlink(join(directory, "SKILL.md"));
-    await rmdir(directory);
+    return withStoreMutationLock(this.root, ".skills.lock", async () => {
+      const current = await this.current(id);
+      if (current.digest !== expectedDigest) throw new Error("Skill changed since it was inspected.");
+      const directory = join(this.root, id);
+      if ((await readdir(directory)).some((name) => name !== "SKILL.md")) throw new Error("Refusing to delete a skill containing other files.");
+      await unlink(join(directory, "SKILL.md"));
+      await rmdir(directory);
+    });
   }
 }
 

@@ -27,7 +27,8 @@ test('every permanent TypeScript test and subprocess fixture has an isolated com
     }
     return result;
   }
-  const source = (await relativeFiles('tests/')).filter((name) => name.endsWith('.ts'));
+  // Frontend tests belong to Vitest/Playwright, not the Node test build (tsconfig.test.json).
+  const source = (await relativeFiles('tests/')).filter((name) => name.endsWith('.ts') && !name.startsWith('frontend/'));
   // Finder may add metadata while a maintainer browses output; it is not compiler output.
   const compiled = (await relativeFiles('.test-build/')).filter((name) => name.split('/').at(-1) !== '.DS_Store');
   assert.ok(source.some((name) => name.endsWith('.test.ts')));

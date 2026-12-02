@@ -3,6 +3,8 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { Socket } from "node:net";
 import { DesktopBridge, type DesktopBridgeReply } from "../desktop/bridge.js";
 import type { DragonsRuntime, RuntimeEvent } from "../runtime.js";
+import { isRemoteEventType } from "./event-types.js";
+import { dashboardCss, dashboardHtml, dashboardScript } from "./dashboard.js";
 
 export type RemoteServerOptions = {
   /** Trusted host supplies cryptographically random, unique bearer tokens (>=32 characters). */
@@ -39,6 +41,7 @@ async function bounded(work: Promise<unknown>): Promise<void> {
  * Loopback-only protocol: Bearer on EVERY request, exact Host and optional allowlisted Origin.
  * POST /connect {} => {ok:true,value:{connectionId}}. All subsequent requests require
  * x-dragons-connection. GET /events opens one SSE stream (data: <RuntimeEvent>\n\n).
+ * GET /sessions returns only the current principal's explicitly owned session IDs.
  * POST /command {sequence,command}: sequence starts at 1, exact-next, consumed before await;
  * returns DesktopBridgeReply. Transport failures use the same error envelope + non-2xx status.
  * DELETE /connection => {ok:true,value:true}. Stream loss is also an explicit disconnect.
@@ -108,7 +111,7 @@ export async function startRemoteServer(options: RemoteServerOptions): Promise<R
     return bounded(connection.closing);
   }
   function emit(connection: Connection, event: RuntimeEvent): void {
-    if (connection.closed) return;
+    if (connection.closed || !isRemoteEventType(event.type)) return;
     const stream = connection.stream;
     if (!stream || stream.destroyed) { void disconnect(connection); return; }
     try {
@@ -171,9 +174,25 @@ export async function startRemoteServer(options: RemoteServerOptions): Promise<R
           seen.add(key);
         }
       }
+      // Navigation cannot carry a Bearer header. Serve only inert, fixed login assets;
+      // all runtime operations below remain authenticated and connection-owned.
+      if (request.method === "GET" && (request.url === "/dashboard" || request.url === "/dashboard/app.js" || request.url === "/dashboard/style.css")) {
+        if (request.headers.host !== host || (request.headers.origin !== undefined && request.headers.origin !== `http://${host}`)) throw new HttpFailure(403, "FORBIDDEN");
+        const script = request.url === "/dashboard/app.js";
+        const stylesheet = request.url === "/dashboard/style.css";
+        const content = script ? dashboardScript : stylesheet ? dashboardCss : dashboardHtml;
+        response.writeHead(200, {
+          "content-type": script ? "text/javascript; charset=utf-8" : stylesheet ? "text/css; charset=utf-8" : "text/html; charset=utf-8",
+          "content-length": Buffer.byteLength(content),
+          "content-security-policy": "default-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; script-src 'self'; style-src 'self'; connect-src 'self'",
+          "referrer-policy": "no-referrer",
+          "x-frame-options": "DENY",
+        });
+        response.end(content); return;
+      }
       // Browser preflight carries no bearer. It exposes only fixed protocol metadata,
       // never runtime access, and is available solely to an exact trusted web origin.
-      if (request.method === "OPTIONS" && ["/connect", "/command", "/events", "/connection"].includes(request.url ?? "")) {
+      if (request.method === "OPTIONS" && ["/connect", "/command", "/events", "/connection", "/sessions"].includes(request.url ?? "")) {
         const origin = request.headers.origin;
         const method = request.headers["access-control-request-method"];
         const requested = request.headers["access-control-request-headers"];
@@ -191,7 +210,7 @@ export async function startRemoteServer(options: RemoteServerOptions): Promise<R
       if (!authenticated) throw new HttpFailure(401, "UNAUTHORIZED");
       if (request.headers.host !== host) throw new HttpFailure(403, "FORBIDDEN");
       const origin = request.headers.origin;
-      if (origin !== undefined && (typeof origin !== "string" || !origins.has(origin))) throw new HttpFailure(403, "FORBIDDEN");
+      if (origin !== undefined && (typeof origin !== "string" || (origin !== `http://${host}` && !origins.has(origin)))) throw new HttpFailure(403, "FORBIDDEN");
       if (origin !== undefined) { response.setHeader("access-control-allow-origin", origin); response.setHeader("vary", "Origin"); }
       authenticated.tokens = Math.min(120, authenticated.tokens + (now - authenticated.last) * 2 / 1000); authenticated.last = now;
       if (authenticated.tokens < 1 || authenticated.inFlight >= 8) throw new HttpFailure(429, "RATE_LIMITED");
@@ -219,6 +238,10 @@ export async function startRemoteServer(options: RemoteServerOptions): Promise<R
       const connection = typeof connectionId === "string" ? principal.connections.get(connectionId) : undefined;
       if (!connection || connection.closed || !connection.bridge || request.headers["x-dragons-connection"] !== connection.id) throw new HttpFailure(403, "NOT_OWNED");
       owned = connection;
+      if (request.method === "GET" && request.url === "/sessions") {
+        if (request.headers["transfer-encoding"] || Number(request.headers["content-length"] ?? 0) !== 0) throw new HttpFailure(400, "INVALID_MESSAGE");
+        respond(response, 200, { ok: true, value: [...principal.sessions] }); return;
+      }
       if (request.method === "GET" && request.url === "/events") {
         if (connection.stream) throw new HttpFailure(409, "CONFLICT");
         if (request.headers["transfer-encoding"] || Number(request.headers["content-length"] ?? 0) !== 0) throw new HttpFailure(400, "INVALID_MESSAGE");

@@ -1,5 +1,7 @@
 import { parseReasoningPreferences, reasoningLevels, validateReasoning, type ReasoningLevel, type ReasoningModels, type ReasoningPreferences } from "./reasoning.js";
 import { isCatalogueModelId, validateModelCatalogue, type ModelCatalogue } from "./model-catalogue.js";
+import { discoveredReasoning, type DiscoverModels } from "./model-discovery.js";
+import { REASONING_LEVELS } from "./reasoning.js";
 import type { AgentModel } from "../agent.js";
 import { createFallbackModel, type AdoptFallbackIdentity, type ProviderFallbackConfiguration } from "./fallback.js";
 
@@ -31,13 +33,15 @@ export type ProviderDescriptor = Readonly<{
   reasoningModels?: ReasoningModels;
   /** Curated IDs, not account entitlement; no discovery or credential access. */
   modelCatalogue?: ModelCatalogue;
+  /** Account-scoped discovery. Its adapter MUST validate dynamic effort before sending a request. */
+  discoverModels?: DiscoverModels;
   /** Creates isolated model state for one Dragons run, session, child, or background job. */
   createModel: (context: ProviderModelFactoryContext) => AgentModel;
 }>;
 
 const PROVIDER_ID = /^[a-z][a-z0-9-]{0,63}$/;
 const PROVIDER_LABEL = /^[\x20-\x7e]{1,128}$/;
-const PROVIDER_DESCRIPTOR_KEYS = new Set(["id", "label", "defaultModel", "credentialRequirement", "capabilities", "reasoningModels", "modelCatalogue", "createModel"]);
+const PROVIDER_DESCRIPTOR_KEYS = new Set(["id", "label", "defaultModel", "credentialRequirement", "capabilities", "reasoningModels", "modelCatalogue", "discoverModels", "createModel"]);
 const PROVIDER_CAPABILITY_KEYS = new Set(["streaming", "toolCalls", "toolResultContinuation", "usageMetadata"]);
 
 function validateDescriptor(descriptor: ProviderDescriptor): void {
@@ -55,6 +59,7 @@ function validateDescriptor(descriptor: ProviderDescriptor): void {
     if (typeof descriptor.capabilities[capability] !== "boolean") throw new Error("Provider capabilities must be explicit booleans.");
   }
   if (descriptor.modelCatalogue !== undefined) validateModelCatalogue(descriptor.modelCatalogue);
+  if (descriptor.discoverModels !== undefined && typeof descriptor.discoverModels !== "function") throw new Error("Provider discovery must be a function.");
   if (descriptor.reasoningModels) {
     if (Object.keys(descriptor.reasoningModels).length > 128) throw new Error("Too many reasoning models.");
     for (const [model, levels] of Object.entries(descriptor.reasoningModels)) {
@@ -79,6 +84,7 @@ function copyDescriptor(descriptor: ProviderDescriptor): ProviderDescriptor {
     }),
     ...(descriptor.reasoningModels ? { reasoningModels: Object.freeze(Object.fromEntries(Object.entries(descriptor.reasoningModels).map(([model, levels]) => [model, Object.freeze([...levels])])) ) } : {}),
     ...(descriptor.modelCatalogue === undefined ? {} : { modelCatalogue: Object.freeze([...descriptor.modelCatalogue]) }),
+    ...(descriptor.discoverModels === undefined ? {} : { discoverModels: descriptor.discoverModels }),
     createModel: descriptor.createModel,
   });
 }
@@ -118,16 +124,28 @@ export class ProviderRegistry {
 
   configureReasoning(preferences: ReasoningPreferences = {}, persist?: (preferences: ReasoningPreferences) => Promise<void>): void {
     const parsed = parseReasoningPreferences(preferences, this.ids());
-    for (const [id, models] of Object.entries(parsed)) for (const [model, level] of Object.entries(models)) validateReasoning(this.get(id).reasoningModels, model, level);
+    // Dynamic capabilities are checked asynchronously by the adapter before requests,
+    // not against a stale embedded catalogue when a profile is reopened offline.
+    for (const [id, models] of Object.entries(parsed)) for (const [model, level] of Object.entries(models)) {
+      if (!this.get(id).discoverModels) validateReasoning(this.get(id).reasoningModels, model, level);
+    }
     this.reasoningPreferences = parsed;
     this.persistReasoning = persist;
   }
 
   async reasoning(id: string, model: string, selection?: string): Promise<string> {
-    const levels = reasoningLevels(this.get(id).reasoningModels, model);
-    if (!levels.length) return "Reasoning is unsupported or unverified for this provider/model; no effort is sent.";
+    const provider = this.get(id);
+    if (selection !== undefined && selection !== "default" && !REASONING_LEVELS.includes(selection as ReasoningLevel)) throw new Error("Reasoning level is unsupported or unverified for this provider/model.");
+    let models = provider.discoverModels ? undefined : provider.reasoningModels;
+    if (provider.discoverModels && selection !== "default") {
+      const snapshot = await provider.discoverModels();
+      if (snapshot.source === "stale") throw new Error("Refresh account models before changing reasoning.");
+      models = discoveredReasoning(snapshot);
+    }
+    const levels = reasoningLevels(models, model);
+    if (!levels.length && !(provider.discoverModels && selection === "default")) return "Reasoning is unsupported or unverified for this provider/model; no effort is sent.";
     if (selection !== undefined) {
-      if (selection !== "default") validateReasoning(this.get(id).reasoningModels, model, selection);
+      if (selection !== "default") validateReasoning(models, model, selection);
       const next = structuredClone(this.reasoningPreferences);
       next[id] ??= {};
       if (selection === "default") delete next[id]![model];
@@ -135,7 +153,7 @@ export class ProviderRegistry {
       await this.persistReasoning?.(structuredClone(next));
       this.reasoningPreferences = next;
     }
-    return `Reasoning: ${this.reasoningPreferences[id]?.[model] ?? "default (provider decides)"}. Available: default, ${levels.join(", ")}. Applies to the next run${this.persistReasoning ? "; saved in this profile" : " (not persisted)"}.`;
+    return `Reasoning: ${this.reasoningPreferences[id]?.[model] ?? "default (provider decides)"}. Available: ${["default", ...levels].join(", ")}. Applies to the next run${this.persistReasoning ? "; saved in this profile" : " (not persisted)"}.`;
   }
 
   register(descriptor: ProviderDescriptor): void {
@@ -167,7 +185,10 @@ export class ProviderRegistry {
       const provider = this.get(providerId);
       const model = factoryContext.model ?? provider.defaultModel;
       const reasoning = factoryContext.reasoning ?? this.reasoningPreferences[providerId]?.[model];
-      if (reasoning !== undefined) validateReasoning(provider.reasoningModels, model, reasoning);
+      if (reasoning !== undefined) {
+        if (!REASONING_LEVELS.includes(reasoning)) throw new Error("Reasoning level is unsupported or unverified for this provider/model.");
+        if (!provider.discoverModels) validateReasoning(provider.reasoningModels, model, reasoning);
+      }
       return provider.createModel({ ...factoryContext, ...(reasoning === undefined ? {} : { reasoning }) });
     };
     let outputStarted = false;

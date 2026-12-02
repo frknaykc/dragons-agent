@@ -67,6 +67,7 @@ test("coding tools declare their operation classifications", async () => {
         edit_file: "WRITE",
         apply_patch: "WRITE",
         shell: "EXECUTE",
+        attach_file: "READ",
       },
     );
   } finally {
@@ -115,6 +116,43 @@ test("read tools do not follow symlinks outside the workspace", async () => {
       rm(workspace, { recursive: true, force: true }),
       rm(outside, { recursive: true, force: true }),
     ]);
+  }
+});
+
+test("read_file extracts Jupyter source cells without execution output or metadata", async () => {
+  const workspace = await createWorkspace();
+  try {
+    await writeFile(join(workspace, "research.ipynb"), JSON.stringify({
+      cells: [
+        { cell_type: "markdown", source: ["# Findings\n", "summary"], metadata: { private: "metadata-secret" } },
+        { cell_type: "code", source: "print(1)", outputs: [{ text: "output-secret" }] },
+      ],
+    }));
+    const read = getTool(await createReadTools(workspace), "read_file");
+    const full = await read.execute({ path: "research.ipynb" });
+    assert.deepEqual(full, { ok: true, output: "[Cell 1: markdown]\n# Findings\nsummary\n\n[Cell 2: code]\nprint(1)" });
+    assert.deepEqual(await read.execute({ path: "research.ipynb", startLine: 5, endLine: 5 }), {
+      ok: true, output: "5:[Cell 2: code]",
+    });
+    assert.equal(full.output.includes("output-secret"), false);
+    assert.equal(full.output.includes("metadata-secret"), false);
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+test("read_file rejects malformed and oversized notebooks without exposing raw content", async () => {
+  const workspace = await createWorkspace();
+  try {
+    const read = getTool(await createReadTools(workspace), "read_file");
+    await writeFile(join(workspace, "broken.ipynb"), "private raw invalid JSON");
+    assert.deepEqual(await read.execute({ path: "broken.ipynb" }), { ok: false, output: "Notebook is not valid JSON." });
+    await writeFile(join(workspace, "bad-cell.ipynb"), JSON.stringify({ cells: [{ cell_type: "code", source: [3] }] }));
+    assert.deepEqual(await read.execute({ path: "bad-cell.ipynb" }), { ok: false, output: "Invalid notebook cell 1 source." });
+    await writeFile(join(workspace, "large.ipynb"), " ".repeat(8 * 1024 * 1024 + 1));
+    assert.deepEqual(await read.execute({ path: "large.ipynb" }), { ok: false, output: "Notebook exceeds the 8 MiB extraction limit." });
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
   }
 });
 

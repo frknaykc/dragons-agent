@@ -7,7 +7,7 @@ export const TOOL_DESCRIBE_NAME = "tool_describe";
 const MAX_RESULTS = 10;
 const MAX_DESCRIBED = 5;
 const MAX_ACTIVATED = 32;
-const MAX_CATALOG_TOOLS = 2_048;
+export const MAX_CATALOG_TOOLS = 2_048;
 const MAX_SCHEMA_BYTES = 16_384; // Match the default per-tool MCP schema limit.
 const MAX_DESCRIPTION_BYTES = 96_000;
 const CORE_NAMES = new Set([
@@ -47,7 +47,8 @@ export class ToolCatalog {
     this.hidden = new Map(tools.filter((tool) => !CORE_NAMES.has(tool.name)).map((tool) => [tool.name, tool]));
     this.searchTool = {
       name: TOOL_SEARCH_NAME, operation: "READ",
-      description: "Search available tools by name and description. Returns bounded metadata only, not schemas or execution authority. Call tool_describe to activate a tool before calling it.",
+      description: "Search available tools by name and description. All keywords must match one tool; try a shorter query if empty. Call tool_describe to activate a result before calling it."
+        + (this.hidden.has("computer_click_element") ? ' For desktop UI actions such as clicking a button, search for "computer_".' : ""),
       inputSchema: { type: "object", properties: { query: { type: "string", description: "One or more keywords." }, offset: { type: "integer", description: `Optional result offset (0-${MAX_CATALOG_TOOLS - 1}).` } }, required: ["query"], additionalProperties: false },
       execute: async (input) => this.search(input),
     };

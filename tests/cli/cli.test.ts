@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Readable } from "node:stream";
@@ -78,6 +78,8 @@ test("CLI fails closed on invalid active profile state before model creation", a
     const configPath = join(root, "config.json");
     const profiles = createDragonsProfileStore({ configPath });
     await profiles.active();
+    // active() is read-only; the fixture must explicitly create its corrupt-state directory.
+    await mkdir(join(root, "profiles"), { recursive: true });
     await writeFile(join(root, "profiles", "active.json"), '{"version":1,"profile":"../outside"}');
     let modelCreated = false;
     await assert.rejects(main(["Say hello"], {
@@ -411,15 +413,17 @@ test("CLI exposes ChatGPT Subscription experimental auth status and logout", asy
   const output: string[] = [];
   let loggedOut = false;
   const chatgptAuth = {
-    async login() {},
-    async status() { return { authenticated: true, expiresAt: "2026-09-04T00:00:00.000Z", storage: "macOS Keychain" }; },
+    async login() { assert.fail("status must not initiate login"); },
+    async status() { return { authenticated: true, expiresAt: "2000-01-01T00:00:00.000Z", storage: "macOS Keychain" }; },
     async logout() { loggedOut = true; },
   };
 
   await main(["auth", "status"], { chatgptAuth, write: (text: string) => output.push(text) });
   await main(["auth", "logout", "--provider", "chatgpt"], { chatgptAuth, write: (text: string) => output.push(text) });
 
-  assert.match(output.join(""), /ChatGPT Subscription \(Experimental\): signed in/);
+  assert.match(output.join(""), /ChatGPT Subscription \(Experimental\): stored sign-in found/);
+  assert.match(output.join(""), /Provider access has not been checked/);
+  assert.match(output.join(""), /expires 2000-01-01T00:00:00.000Z/);
   assert.match(output.join(""), /Credential storage: macOS Keychain/);
   assert.match(output.join(""), /ChatGPT Subscription \(Experimental\): signed out/);
   assert.equal(loggedOut, true);

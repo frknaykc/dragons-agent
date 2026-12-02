@@ -1,14 +1,17 @@
 // Exercise the packaged host or sandbox renderer with an isolated profile and loopback model fixtures.
-// The renderer fixture starts with an isolated HOME, then restores OS HOME in its
-// disposable main process after profile composition so Keychain can resolve its account.
+// Keep OS HOME unchanged; isolate Dragons config before renderer host composition.
 import assert from 'node:assert/strict';
+import { extractFile } from '@electron/asar';
+import { requestDesktopQuit } from '../tests/acceptance/desktop-acceptance.mjs';
+import { packagedKeychainEnvironment, preparePackagedKeychainContext } from '../tests/acceptance/packaged-keychain-context.mjs';
+import { packagedApiKeyFixture } from '../tests/acceptance/packaged-api-key-fixture.mjs';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, mkdir, readFile, realpath, rm } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getDragonsConfigPath, saveDragonsConfig } from '../dist/config.js';
@@ -26,8 +29,31 @@ const profile = `fixture-${randomBytes(12).toString('hex')}`;
 const store = createApiKeyStore(profile, 'openai-api');
 const fixtureKey = randomBytes(24).toString('hex');
 const counts = { local: 0, remote: 0, aggregate: 0 };
+const failedRun = { local: 0, remote: 0 };
+const readTools = new Set(['list_directory', 'read_file', 'search_files', 'grep', 'project_info',
+  'list_symbols', 'find_symbol', 'find_references', 'suggest_tests', 'review_changes', 'git_status', 'git_diff', 'git_log', 'attach_file']);
+const checkCandidateTools = (names) => {
+  assert.ok(names.includes('read_file') && names.every((name) => readTools.has(name)), 'Unexpected candidate tools');
+};
 const transport = { tcp: 0, tls: 0, tlsErrors: 0, rejected: 0 };
 let local, remote, child, rendererSocket, inspectorSocket, saved = false, stage = 'setup';
+let keychainContext;
+let fixtureContext, fixtureExpressions, fixtureBreakpoint;
+let inspectorRequestId = 1_000_000;
+const inspectorRequest = (method, params = {}) => new Promise((done, reject) => {
+  const id = ++inspectorRequestId;
+  const timer = setTimeout(() => { inspectorSocket.removeEventListener('message', receive); reject(new Error('Fixture inspector timed out')); }, 5000);
+  const receive = (event) => {
+    const message = JSON.parse(event.data);
+    if (message.id !== id) return;
+    clearTimeout(timer);
+    inspectorSocket.removeEventListener('message', receive);
+    if (message.error || message.result?.exceptionDetails) reject(new Error('Fixture inspector failed'));
+    else done(message.result);
+  };
+  inspectorSocket.addEventListener('message', receive);
+  inspectorSocket.send(JSON.stringify({ id, method, params }));
+});
 const deadline = setTimeout(() => child?.kill('SIGKILL'), 90_000);
 const sendSse = (response, content, openai = false) => {
   response.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -74,33 +100,58 @@ const until = async (socket, expression, timeoutMilliseconds = 15_000) => {
   }
   throw new Error('Packaged renderer condition unmet');
 };
+const removeRendererFixture = async () => {
+  await inspectorRequest('Debugger.removeBreakpoint', { breakpointId: fixtureBreakpoint });
+  fixtureBreakpoint = undefined;
+  assert.ok(Number.isInteger(fixtureContext), 'Missing native fixture context');
+  const removed = await inspectorRequest('Runtime.evaluate', { contextId: fixtureContext,
+    expression: fixtureExpressions.cleanup, returnByValue: true, awaitPromise: true });
+  assert.equal(removed.result?.value, true, 'Packaged native fixture cleanup failed');
+};
 const runRenderer = async ({ cert, remotePort, configPath }) => {
   stage = 'renderer-profile';
   await createDragonsProfileStore({ configPath }).select(profile);
   stage = 'renderer-readiness';
-  child = spawn(executable, ['--inspect=127.0.0.1:0', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
+  const configSource = extractFile(resolve(executable, '..', '..', 'Resources/app.asar'), 'dist/config.js').toString('utf8');
+  child = spawn(executable, ['--inspect-brk=127.0.0.1:0', '--remote-debugging-address=127.0.0.1', '--remote-debugging-port=0',
     `--user-data-dir=${join(root, 'chromium')}`, `--workspace=${root}`], { cwd: root, env: {
-      HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, 'config'), APPDATA: join(home, 'config'),
-      LOCALAPPDATA: join(home, 'local'), PATH: process.env.PATH || '', TMPDIR: root, TEMP: root, TMP: root,
+      ...packagedKeychainEnvironment({ realHome: homedir(), appHome: home, root, path: process.env.PATH || '' }),
       NODE_EXTRA_CA_CERTS: cert, OPENAI_BASE_URL: `https://127.0.0.1:${remotePort}/v1`,
     }, stdio: ['ignore', 'ignore', 'pipe'] });
-  const urls = await new Promise((done, reject) => {
+  let browserUrl;
+  const nodeUrl = await new Promise((done, reject) => {
     let buffer = '';
     child.once('error', () => reject(new Error('Packaged executable could not start')));
     child.once('exit', () => reject(new Error('Packaged executable exited before inspector readiness')));
     child.stderr.on('data', (chunk) => {
       buffer = (buffer + chunk).slice(-8192);
       const node = buffer.match(/Debugger listening on (ws:\/\/127\.0\.0\.1:\d+\/[^\s]+)/)?.[1];
-      const browser = buffer.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/[^\s]+)/)?.[1];
-      if (node && browser) done({ node, browser });
+      browserUrl = buffer.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/[^\s]+)/)?.[1] ?? browserUrl;
+      if (node) done(node);
     });
   });
+  inspectorSocket = await connect(nodeUrl);
+  inspectorSocket.addEventListener('message', (event) => {
+    const message = JSON.parse(event.data);
+    if (message.method === 'Debugger.scriptParsed' && message.params.url.endsWith('/dist/provider/api-key-auth.js')) {
+      fixtureContext = message.params.executionContextId;
+    }
+  });
+  fixtureExpressions = packagedApiKeyFixture({ profile, fixtureKey,
+    source: extractFile(resolve(executable, '..', '..', 'Resources/app.asar'), 'dist/provider/api-key-auth.js').toString('utf8') });
+  await inspectorRequest('Debugger.enable');
+  fixtureBreakpoint = (await inspectorRequest('Debugger.setBreakpointByUrl', { urlRegex: 'dist/provider/api-key-auth[.]js$',
+    lineNumber: fixtureExpressions.lineNumber, condition: fixtureExpressions.condition })).breakpointId;
+  assert.ok(typeof fixtureBreakpoint === 'string', 'Missing native fixture breakpoint');
+  keychainContext = await preparePackagedKeychainContext(inspectorSocket, { configSource, homeDirectory: home, pid: child.pid });
+  for (let index = 0; index < 300 && !browserUrl; index++) await new Promise((done) => setTimeout(done, 100));
+  assert.ok(browserUrl, 'Packaged browser inspector unavailable');
   stage = 'renderer-discovery';
   let page;
   for (let i = 0; i < 100; i++) {
-    const pages = await (await fetch(new URL('/json/list', urls.browser.replace(/^ws:/, 'http:')),
+    const pages = await (await fetch(new URL('/json/list', browserUrl.replace(/^ws:/, 'http:')),
       { signal: AbortSignal.timeout(2000) })).json();
-    page = pages.find((entry) => entry.type === 'page' && entry.url.endsWith('/desktop/index.html'));
+    page = pages.find((entry) => entry.type === 'page' && entry.url.split('#', 1)[0].endsWith('/desktop/ui/index.html'));
     if (page) break;
     await new Promise((done) => setTimeout(done, 100));
   }
@@ -109,12 +160,7 @@ const runRenderer = async ({ cert, remotePort, configPath }) => {
   await until(rendererSocket, '!!document.querySelector("#composer") && !!window.dragons?.request && !document.querySelector("#send").disabled');
   assert.deepEqual(await evaluate(rendererSocket, '[typeof require, typeof process, typeof window.dragons.request]'),
     ['undefined', 'undefined', 'function']);
-  // Runtime/profile/config are now pinned to the isolated HOME. Keychain needs
-  // the real OS HOME; change it in this disposable process before any request.
-  stage = 'renderer-keychain-context';
-  inspectorSocket = await connect(urls.node);
-  assert.equal(await evaluate(inspectorSocket, `process.env.HOME=${JSON.stringify(process.env.HOME)};process.pid`), child.pid);
-  inspectorSocket.close(); inspectorSocket = undefined;
+  keychainContext.assertReady();
   const send = (text) => evaluate(rendererSocket,
     `document.querySelector('#prompt').value=${JSON.stringify(text)};document.querySelector('#composer').requestSubmit()`);
   stage = 'renderer-session';
@@ -127,22 +173,31 @@ const runRenderer = async ({ cert, remotePort, configPath }) => {
     /local:fixture-local.*openai-api:fixture-remote.*SHARE/s);
   assert.deepEqual(counts, { local: 0, remote: 0, aggregate: 0 });
   stage = 'renderer-share';
+  keychainContext.assertReady();
   const shareStarted = Date.now();
   await send('/moa confirm SHARE');
   try {
-    // Candidate work may remain busy beyond the short UI-readiness timeout before HTTPS begins.
-    await until(rendererSocket, 'document.querySelector("#messages").textContent.includes("combined fixture answer") && !document.querySelector("#send").disabled', 45_000);
+    await until(rendererSocket, '(document.querySelector("#messages").textContent.includes("combined fixture answer") || !!document.querySelector("#error").textContent) && !document.querySelector("#send").disabled', 45_000);
   } catch (error) {
     const state = await evaluate(rendererSocket, '({last:document.querySelector("#messages").lastElementChild?.textContent,error:document.querySelector("#error").textContent,busy:document.querySelector("#send").disabled})');
     throw new Error(`Renderer completion failed after ${Date.now() - shareStarted}ms: ${JSON.stringify(state).replaceAll(fixtureKey, '[REDACTED]').slice(0, 640)}`, { cause: error });
   }
   const shareMilliseconds = Date.now() - shareStarted;
+  keychainContext.assertReady();
+  assert.ok(Number.isInteger(fixtureContext), 'Packaged fixture context unavailable');
+  const native = await inspectorRequest('Runtime.evaluate', { contextId: fixtureContext,
+    expression: fixtureExpressions.status, returnByValue: true });
+  const status = native.result?.value;
+  assert.ok(status?.created && status.started >= 1 && status.started === status.completed && status.rejected === 0,
+    'Expected verified native fixture reads');
   assert.equal(await evaluate(rendererSocket, 'document.querySelector("#error").textContent'), '');
   assert.deepEqual(counts, { local: 1, remote: 1, aggregate: 1 });
   if (shareMilliseconds > 15_000) console.log(`DESKTOP_INSTALLED_MIXTURE_RENDERER_DELAY shareMilliseconds=${shareMilliseconds}`);
   stage = 'renderer-quit';
+  await removeRendererFixture();
+  keychainContext.close(); inspectorSocket.close(); inspectorSocket = undefined;
   const exited = once(child, 'exit', { signal: AbortSignal.timeout(5000) });
-  rendererSocket.send(JSON.stringify({ id: 2147483647, method: 'Page.close' }));
+  requestDesktopQuit(child, rendererSocket, 2147483647);
   const [code, signal] = await exited;
   assert.equal(code, 0); assert.equal(signal, null);
   rendererSocket.close(); rendererSocket = undefined; child = undefined;
@@ -158,17 +213,21 @@ try {
   local = createHttpServer(async (request, response) => {
     try {
       assert.equal(request.url, '/v1/chat/completions');
+      assert.ok(!('authorization' in request.headers));
       const body = await receive(request);
       assert.equal(body.model, 'fixture-local');
       if (body.messages?.some((message) => message.content?.includes('remote report'))) {
         assert.match(JSON.stringify(body.messages), /\[local\] local report.*\[openai-api\] remote report/s);
+        assert.deepEqual(body.tools ?? [], []);
         counts.aggregate++;
         sendSse(response, 'combined fixture answer');
       } else {
-        counts.local++;
+        checkCandidateTools(body.tools.map((tool) => tool.function.name));
+        if (body.messages.some((message) => message.content === 'Check candidate failure')) failedRun.local++;
+        else counts.local++;
         sendSse(response, 'local report');
       }
-    } catch { response.writeHead(400); response.end(); }
+    } catch { transport.rejected++; response.writeHead(400); response.end(); }
   });
   const localPort = await listen(local);
   remote = createHttpsServer({ cert: await readFile(cert), key: await readFile(keyPath) }, async (request, response) => {
@@ -177,6 +236,12 @@ try {
       assert.equal(request.headers.authorization, `Bearer ${fixtureKey}`);
       const body = await receive(request);
       assert.equal(body.model, 'fixture-remote');
+      checkCandidateTools(body.tools.map((tool) => tool.name));
+      if (!renderer && body.input === 'Check candidate failure') {
+        failedRun.remote++;
+        response.writeHead(400, { 'content-type': 'application/json' }).end('{"error":{"message":"fixture rejection"}}');
+        return;
+      }
       assert.equal(body.input, 'Inspect this workspace');
       counts.remote++;
       sendSse(response, 'remote report', true);
@@ -192,10 +257,17 @@ try {
     localEndpoint: `http://127.0.0.1:${localPort}/v1` }, profileConfigPath);
   stage = 'keychain';
   assert.equal(await store.load(), undefined);
-  saved = true;
-  await store.save(fixtureKey);
+  // The renderer creates its synthetic entry in-process. A Node-created entry
+  // tests cross-application Keychain authorization, not renderer synthesis.
+  if (!renderer) {
+    saved = true;
+    await store.save(fixtureKey);
+    const other = createApiKeyStore(`fixture-${randomBytes(12).toString('hex')}`, 'openai-api');
+    assert.ok(await other.load() === undefined, 'Other fixture profile unexpectedly has an API key');
+  }
   if (renderer) {
     await runRenderer({ cert, remotePort, configPath });
+    assert.equal(transport.rejected, 0, 'Unexpected fixture request');
     console.log('DESKTOP_INSTALLED_MIXTURE_RENDERER_SYNTHESIS_PASS packaged sandbox renderer / OS Keychain / loopback HTTPS / Local+OpenAI candidates / Local aggregator');
   } else {
     stage = 'packaged-host';
@@ -219,7 +291,10 @@ try {
     assert.equal(result.signal, null);
     assert.equal(result.status?.[0], 'pass');
     assert.deepEqual(counts, { local: 1, remote: 1, aggregate: 1 });
-    console.log('DESKTOP_INSTALLED_MIXTURE_SYNTHESIS_PASS packaged host / OS Keychain / loopback HTTPS / Local+OpenAI candidates / Local aggregator');
+    assert.equal(failedRun.remote, 1);
+    assert.ok(failedRun.local <= 1); // The failing candidate can cancel its sibling before dispatch.
+    assert.equal(transport.rejected, 0, 'Unexpected fixture request');
+    console.log('DESKTOP_INSTALLED_MIXTURE_SYNTHESIS_PASS packaged host / isolated Keychain fixture / READ-only candidates / tool-free synthesis / failed candidate: no synthesis or replay');
   }
 } catch (error) {
   process.exitCode = 1;
@@ -227,6 +302,11 @@ try {
   console.error(`DESKTOP_INSTALLED_MIXTURE_SYNTHESIS_FAILED stage=${stage} reason=${reason} counts=${JSON.stringify(counts)} transport=${JSON.stringify(transport)} (raw process output suppressed)`);
 } finally {
   clearTimeout(deadline);
+  if (fixtureBreakpoint) {
+    try { await removeRendererFixture(); }
+    catch { console.error('ISOLATED_RENDERER_KEYRING_CLEANUP_UNVERIFIED'); process.exitCode = 1; }
+  }
+  keychainContext?.close();
   rendererSocket?.close(); inspectorSocket?.close();
   if (child?.pid && child.exitCode === null && child.signalCode === null) {
     try { const exited = once(child, 'exit', { signal: AbortSignal.timeout(5000) }); child.kill('SIGKILL'); await exited; }

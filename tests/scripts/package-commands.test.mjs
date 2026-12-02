@@ -46,7 +46,7 @@ if (process.argv[2] === 'build') process.exitCode = 23;
     assert.match(error.stderr, /RELEASE_CHECK_FAILED: pnpm build \(exit 23\)/);
   }
   const calls = (await readFile(log, "utf8")).trim().split("\n").map(JSON.parse);
-  assert.deepEqual(calls, [["test"], ["typecheck"], ["build"]]);
+  assert.deepEqual(calls, [["test"], ["typecheck"], ["test:frontend"], ["build"]]);
 }));
 
 test("package commands pass metacharacters literally and pipe input without a shell", async () => fixture(async (directory) => {

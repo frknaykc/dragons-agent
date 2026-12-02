@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -72,6 +72,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   assert.match(contents, /package\/dist\/skill-hub\.d\.ts/);
   assert.match(contents, /package\/dist\/skill-management\.js/);
   assert.match(contents, /package\/dist\/skill-management\.d\.ts/);
+  for (const name of ["dashboard.html", "dashboard.css", "dashboard.js"]) {
+    assert.ok(contents.split(/\r?\n/).includes(`package/dist/remote/${name}`), `Missing packaged remote asset: ${name}`);
+  }
   assert.match(contents, /package\/dist\/skill-curator\.js/);
   assert.match(contents, /package\/dist\/skill-curator\.d\.ts/);
   assert.match(contents, /package\/dist\/external-memory\.js/);
@@ -90,7 +93,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const packagedLicense = await command("tar", ["-xOf", tarball, "package/LICENSE"], directory);
   assert.equal(packagedManifest.license, "MIT");
   assert.equal(packagedManifest.types, "./dist/runtime.d.ts");
-  assert.deepEqual(packagedManifest.exports, { ".": "./dist/runtime.js", "./runtime": "./dist/runtime.js", "./plugins": "./dist/plugins.js", "./lifecycle-hooks": "./dist/lifecycle-hooks.js", "./plugin-catalog": "./dist/plugin-catalog.js", "./skill-hub": "./dist/skill-hub.js", "./skill-management": "./dist/skill-management.js", "./skill-curator": "./dist/skill-curator.js", "./external-memory": "./dist/external-memory.js", "./cron-schedule": "./dist/cron-schedule.js", "./cron-scheduler": "./dist/cron-scheduler.js", "./cron-store": "./dist/cron-store.js", "./cron-runner": "./dist/cron-runner.js", "./session-loop": "./dist/session-loop.js", "./session-loop-runtime": "./dist/session-loop-runtime.js", "./persistent-goals": "./dist/persistent-goals.js", "./persistent-goal-store": "./dist/persistent-goal-store.js", "./persistent-goals-runtime": "./dist/persistent-goals-runtime.js", "./kanban": "./dist/kanban.js", "./kanban-worker": "./dist/kanban-worker.js", "./kanban-worker-process": "./dist/kanban-worker-process.js", "./kanban-worker-lane": "./dist/kanban-worker-lane.js", "./mixture-of-agents": "./dist/mixture-of-agents.js", "./batch-queue": "./dist/batch-queue.js", "./batch-runner": "./dist/batch-runner.js", "./profiles": "./dist/profiles.js", "./skills": "./dist/skills.js", "./remote/client": "./dist/remote/client.js", "./remote/server": "./dist/remote/server.js", "./remote/runtime": "./dist/remote/runtime.js", "./shared-runtime": "./dist/shared-runtime.js" });
+  assert.deepEqual(packagedManifest.exports, { ".": "./dist/runtime.js", "./runtime": "./dist/runtime.js", "./tools": "./dist/tools.js", "./host-egress": "./dist/host-egress.js", "./web-research": "./dist/web-research.js", "./specialized-search": "./dist/specialized-search.js", "./browser-automation": "./dist/browser-automation.js", "./computer-use": "./dist/computer-use.js", "./execution-backend": "./dist/execution-backend.js", "./execution-backend-factory": "./dist/execution-backend-factory.js", "./plugins": "./dist/plugins.js", "./lifecycle-hooks": "./dist/lifecycle-hooks.js", "./plugin-catalog": "./dist/plugin-catalog.js", "./skill-hub": "./dist/skill-hub.js", "./skill-management": "./dist/skill-management.js", "./skill-curator": "./dist/skill-curator.js", "./external-memory": "./dist/external-memory.js", "./cron-schedule": "./dist/cron-schedule.js", "./cron-scheduler": "./dist/cron-scheduler.js", "./cron-store": "./dist/cron-store.js", "./cron-runner": "./dist/cron-runner.js", "./session-loop": "./dist/session-loop.js", "./session-loop-runtime": "./dist/session-loop-runtime.js", "./persistent-goals": "./dist/persistent-goals.js", "./persistent-goal-store": "./dist/persistent-goal-store.js", "./persistent-goals-runtime": "./dist/persistent-goals-runtime.js", "./kanban": "./dist/kanban.js", "./kanban-worker": "./dist/kanban-worker.js", "./kanban-worker-process": "./dist/kanban-worker-process.js", "./kanban-worker-lane": "./dist/kanban-worker-lane.js", "./mixture-of-agents": "./dist/mixture-of-agents.js", "./batch-queue": "./dist/batch-queue.js", "./batch-runner": "./dist/batch-runner.js", "./profiles": "./dist/profiles.js", "./skills": "./dist/skills.js", "./remote/client": "./dist/remote/client.js", "./remote/server": "./dist/remote/server.js", "./remote/runtime": "./dist/remote/runtime.js", "./shared-runtime": "./dist/shared-runtime.js" });
   assert.match(packagedLicense, /^MIT License\n\nCopyright \(c\) 2026 Furkan "NaxoziwuS" Aykaç\n/);
   assert.equal(packagedLicense.includes("[INSERT COPYRIGHT HOLDER]"), false, "packaged license must not retain a copyright placeholder");
 
@@ -115,6 +118,14 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   assert.ok(config.trim() === "{}", "installed CLI config must be empty in isolated profile");
   assert.ok(/No saved Dragons sessions/.test(sessions), "installed CLI sessions must be empty in isolated profile");
   assert.equal(runtimeApi.trim(), "RUNTIME_API_OK");
+  const sessionAlias = await command(process.execPath, [bin, "sessions"], install, isolatedEnv);
+  assert.equal(sessionAlias, await command(process.execPath, [bin, "session", "list"], install, isolatedEnv));
+  await command(process.execPath, [bin, "config", "set", "provider", "local"], install, isolatedEnv);
+  await command(process.execPath, [bin, "config", "set", "models.local", "package-fixture"], install, isolatedEnv);
+  assert.equal((await command(process.execPath, [bin, "config", "get", "provider"], install, isolatedEnv)).trim(), "local");
+  assert.equal((await command(process.execPath, [bin, "config", "get", "models.local"], install, isolatedEnv)).trim(), "package-fixture");
+  await commandWithInput(process.execPath, [bin, "chat"], install, isolatedEnv, "exit\n");
+  await assert.rejects(command(process.execPath, [bin, "model"], install, isolatedEnv), /requires a TTY/);
   const pluginApi = await command(process.execPath, ["--input-type=module", "--eval", "import { PluginRegistry, validatePluginManifest } from 'dragons-agent/plugins'; if (typeof PluginRegistry !== 'function' || typeof validatePluginManifest !== 'function') throw new Error('plugin API unavailable'); process.stdout.write('PLUGIN_API_OK\\n');"], install, isolatedEnv);
   assert.equal(pluginApi.trim(), "PLUGIN_API_OK");
   const lifecycleApi = await command(process.execPath, ["--input-type=module", "--eval", "import { prepareLifecycleHooks } from 'dragons-agent/lifecycle-hooks'; if (typeof prepareLifecycleHooks !== 'function') throw new Error('lifecycle API unavailable'); process.stdout.write('LIFECYCLE_API_OK\\n');"], install, isolatedEnv);
@@ -123,6 +134,21 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   assert.equal(catalogApi.trim(), "CATALOG_API_OK");
   const skillHubApi = await command(process.execPath, ["--input-type=module", "--eval", "import { SkillHub } from 'dragons-agent/skill-hub'; const hub = new SkillHub('./skills-demo'); if (hub.list().length !== 2 || (await hub.install('bundled', 'quick-notes', '1.1.0')).id !== 'quick-notes') throw new Error('skill hub unavailable'); process.stdout.write('SKILL_HUB_API_OK\\n');"], install, isolatedEnv);
   assert.equal(skillHubApi.trim(), "SKILL_HUB_API_OK");
+  // Exercise the installed CLI, not the source checkout. Use a throwaway workspace and profile.
+  const draftWorkspace = join(directory, "skill-workspace");
+  await mkdir(draftWorkspace);
+  const draft = "---\nname: Package note\ndescription: Package fixture\n---\nReview the local change.\n";
+  await writeFile(join(draftWorkspace, "draft.md"), draft);
+  const author = (...args) => command(process.execPath, [bin, "skills", ...args], draftWorkspace, isolatedEnv);
+  const target = join(draftWorkspace, ".dragons", "skills", "package-note", "SKILL.md");
+  const preview = await author("create", "project", "package-note", "--file", "draft.md");
+  const draftPin = preview.match(/Draft SHA-256: ([a-f0-9]{64})/)?.[1];
+  assert.ok(draftPin, "installed CLI must preview the new revision");
+  await assert.rejects(readFile(target), { code: "ENOENT" });
+  await author("create", "project", "package-note", "--file", "draft.md", "--save", draftPin);
+  assert.equal(await readFile(target, "utf8"), draft);
+  await author("archive", "project", "package-note", "--expected-digest", draftPin, "--confirm");
+  await assert.rejects(readFile(target), { code: "ENOENT" });
   const externalMemoryApi = await command(process.execPath, ["--input-type=module", "--eval", "import { shareMemoryWithProvider, removeMemoryFromProvider } from 'dragons-agent/external-memory'; if (typeof shareMemoryWithProvider !== 'function' || typeof removeMemoryFromProvider !== 'function') throw new Error('external memory contract unavailable'); process.stdout.write('EXTERNAL_MEMORY_API_OK\\n');"], install, isolatedEnv);
   assert.equal(externalMemoryApi.trim(), "EXTERNAL_MEMORY_API_OK");
   const cronApi = await command(process.execPath, ["--input-type=module", "--eval", "import { nextCronOccurrence } from 'dragons-agent/cron-schedule'; import { CronScheduler } from 'dragons-agent/cron-scheduler'; import { createFileCronTaskStore } from 'dragons-agent/cron-store'; import { createReadOnlyCronRunner } from 'dragons-agent/cron-runner'; if (typeof nextCronOccurrence !== 'function' || typeof CronScheduler !== 'function' || typeof createFileCronTaskStore !== 'function' || typeof createReadOnlyCronRunner !== 'function') throw new Error('cron API unavailable'); process.stdout.write('CRON_API_OK\\n');"], install, isolatedEnv);

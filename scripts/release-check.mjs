@@ -13,7 +13,7 @@ export function pnpmInvocation(platform = process.platform, npmExecPath = proces
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [pnpm, prefix] = pnpmInvocation();
-  for (const args of [["test"], ["typecheck"], ["build"], ["verify:package"]]) {
+  for (const args of [["test"], ["typecheck"], ["test:frontend"], ["build"], ["verify:package"]]) {
     // Stream complete diagnostics, including failed gates, without execFile's buffer
     // limit or Node's truncation of an uncaught error's stdout/stderr properties.
     const code = await new Promise((resolve, reject) => {

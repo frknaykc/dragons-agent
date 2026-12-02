@@ -54,7 +54,7 @@ test("Codex transport streams ordered text and surfaces only completed function 
         { type: "response.output_item.added", item: { type: "function_call", call_id: "call_123", name: "read_file", arguments: "{\"path\":", status: "in_progress" } },
         { type: "response.output_text.delta", delta: "now." },
         { type: "response.output_item.done", item: { type: "function_call", call_id: "call_123", name: "read_file", arguments: "{\"path\":\"package.json\"}", status: "completed" } },
-        { type: "response.completed", response: { id: "resp_1" } },
+        { type: "response.completed", response: { id: "resp_1", usage: { total_tokens: 0 } } },
       ]);
     },
   });
@@ -66,6 +66,7 @@ test("Codex transport streams ordered text and surfaces only completed function 
   assert.deepEqual(deltas, ["Checking ", "now."]);
   assert.deepEqual(response, {
     responseId: "resp_1",
+    usage: { totalTokens: 0 },
     text: "Checking now.",
     textWasStreamed: true,
     toolCalls: [{ callId: "call_123", name: "read_file", arguments: "{\"path\":\"package.json\"}" }],

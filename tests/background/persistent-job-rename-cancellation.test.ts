@@ -58,9 +58,10 @@ test("Windows rename retry queues behind cancellation across canonical store ins
       return original.writeFile(path, ...args);
     };
     syncBuiltinESMExports();
+    // Load native transitive dependencies on the real host before simulating Windows.
+    const { createPersistentBackgroundJobStore, PersistentBackgroundJobManager } = await import(${JSON.stringify(new URL("../../dist/persistent-background-jobs.js", import.meta.url).href)});
     Object.defineProperty(process, 'platform', { value: 'win32' });
     try {
-      const { createPersistentBackgroundJobStore, PersistentBackgroundJobManager } = await import(${JSON.stringify(new URL("../../dist/persistent-background-jobs.js", import.meta.url).href)});
       const backing = createPersistentBackgroundJobStore(root);
       const other = createPersistentBackgroundJobStore(canonicalRoot + '/.');
       const manager = new PersistentBackgroundJobManager({ store: {

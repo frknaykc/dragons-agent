@@ -2,6 +2,7 @@ import { contextUrlFromArguments, INLINE_URL_TOOL } from "../inline-context-url.
 import { formatLspApproval, lspApprovalFromArguments } from "../lsp-approval.js";
 import { toolMutationWarning } from "../tool-mutation-warning.js";
 import type { ToolOperation, ToolResult } from "../tools.js";
+import { pathToFileURL } from "node:url";
 import stringWidth from "string-width";
 import { DRAGONS_ART, DRAGONS_MOTTO, DRAGONS_TITLE } from "./banner.js";
 
@@ -18,7 +19,6 @@ export type TerminalRendererOptions = {
 
 export type StatusLineOptions = {
   model: string;
-  context?: string;
   state: ActivityState;
   frame: number;
   sessionElapsedMs: number;
@@ -143,10 +143,9 @@ export function formatSeparator(width: number): string {
 }
 
 export function formatStatusLine(options: StatusLineOptions): string {
-  const context = options.context ?? "--";
   const runElapsed = options.runElapsedMs ?? 0;
   const spinner = options.state === "idle" ? "" : `${SPINNER_FRAMES[options.frame % SPINNER_FRAMES.length]} `;
-  const line = `⚕ ${options.model} │ ctx ${context} │ [${activityBar(options.state, options.frame)}] ${spinner}${options.state} │ ${formatElapsedTime(options.sessionElapsedMs)} │ ⏲ ${formatElapsedTime(runElapsed)}`;
+  const line = `⚕ ${options.model} │ [${activityBar(options.state, options.frame)}] ${spinner}${options.state} │ ${formatElapsedTime(options.sessionElapsedMs)} │ ⏲ ${formatElapsedTime(runElapsed)}`;
   return options.width === undefined ? line : truncate(line, Math.max(1, options.width));
 }
 
@@ -274,18 +273,26 @@ export class TerminalRenderer {
     this.setActivity(state);
   }
 
-  renderToolCompleted(name: string, ok: boolean, changedPaths?: string[], rollbackCoverage?: ToolResult["rollbackCoverage"], lspDiagnostics?: string): void {
+  renderToolCompleted(name: string, ok: boolean, changedPaths?: string[], rollbackCoverage?: ToolResult["rollbackCoverage"],
+    lspDiagnostics?: string, artifact?: ToolResult["artifact"]): void {
     this.stopTransient();
     if (lspDiagnostics) this.options.write(`\n${lspDiagnostics}\n`);
     const warning = toolMutationWarning({ ok, changedPaths, rollbackCoverage });
     if (warning) this.options.write(`\n${warning}\n`);
     if (!this.options.isTTY) {
       this.options.write(`\n${formatToolCompletion(name, ok)}\n`);
-      return;
+    } else {
+      const output = style(formatToolCompletion(name, ok), ok ? ANSI.green : ANSI.red, this.options.color);
+      this.options.write(`\n${output}\n`);
+      if (ok) this.setActivity("thinking");
     }
-    const output = style(formatToolCompletion(name, ok), ok ? ANSI.green : ANSI.red, this.options.color);
-    this.options.write(`\n${output}\n`);
-    if (ok) this.setActivity("thinking");
+    if ((name !== "attach_file" && name !== "generate_image") || !ok || !artifact || !/^[^\x00-\x1f\x7f]{1,512}$/.test(artifact.path)
+      || !/^[^\x00-\x1f\x7f]{1,2048}$/.test(artifact.absolutePath)) return;
+    const action = this.options.isTTY
+      ? `\x1b]8;;${pathToFileURL(artifact.absolutePath).href}\x1b\\Open / download\x1b]8;;\x1b\\`
+      : `Open / download: ${artifact.absolutePath}`;
+    const preview = artifact.preview?.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "").slice(0, 2048);
+    this.options.write(`\nAttachment: ${artifact.path} (${artifact.bytes} bytes, ${artifact.mimeType})\n${preview ? `Preview:\n${preview}\n` : ""}${action}\n`);
   }
 
   renderApproval(presentation: ApprovalPresentation): void {

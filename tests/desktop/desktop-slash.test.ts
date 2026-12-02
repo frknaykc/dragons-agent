@@ -55,7 +55,7 @@ test("desktop API-key login is host-only, secret-free in replies/runtime and clo
     profileName: "work", sessions: createSessionStore(join(directory, "sessions")), workingDirectory: directory, authOptions: {},
   });
   local.requestSecret = async () => "synthetic-private-key";
-  const f = fixture(local);
+  const f = fixture(local, async () => assert.fail("credential restart must not reopen a local profile"));
   const reply = await f.bridge.request({ type: "slash", content: "/login gemini" });
   assert.equal(value(reply).kind, "restart");
   assert.doesNotMatch(JSON.stringify(reply), /synthetic-private-key/);
@@ -207,7 +207,7 @@ test("desktop close during API-key status discards late results and rejects conc
 
 const id = "12345678-1234-1234-1234-123456789012";
 function value(reply: DesktopBridgeReply): any { assert.equal(reply.ok, true); if (!reply.ok) throw new Error("failed"); return reply.value; }
-function fixture(local?: DesktopLocalControls) {
+function fixture(local?: DesktopLocalControls, switchProfile?: (commit: () => Promise<void>) => Promise<void>) {
   const calls: string[] = [];
   const runtime = {
     providers: () => [],
@@ -217,7 +217,7 @@ function fixture(local?: DesktopLocalControls) {
     dispose: async () => { calls.push("dispose"); },
     sendUserInput: async () => { calls.push("MODEL"); throw new Error("must not call"); },
   } as unknown as DragonsRuntime;
-  return { bridge: new DesktopBridge(runtime, () => {}, local), runtime, calls };
+  return { bridge: new DesktopBridge(runtime, () => {}, local, undefined, switchProfile), runtime, calls };
 }
 function controls(calls: string[]): DesktopLocalControls {
   return {
@@ -274,6 +274,35 @@ test("desktop local commands validate exact input and keep selection shut down b
   assert.deepEqual(calls, ["work", "close-auth", "select:work"]);
   assert.equal((await f.bridge.request({ type: "create" })).ok, false);
 });
+test("only confirmed existing profile selection can replace a local runtime", async () => {
+  const calls: string[] = []; const local = controls(calls);
+  local.profileList = async () => ({ current: "default", names: ["default", "work"] });
+  const f = fixture(local, async commit => { assert.deepEqual(f.calls, ["dispose"]); await commit(); calls.push("reopen"); });
+  for (const choice of ["../path", "missing", "default"]) {
+    assert.equal(value(await f.bridge.request({ type: "slash", content: `/profile select ${choice}` })).kind, "text");
+  }
+  assert.equal((await f.bridge.request({ type: "profile_selected", name: "work" })).ok, false);
+  assert.deepEqual(calls, []); assert.deepEqual(f.calls, []);
+  assert.equal(value(await f.bridge.request({ type: "slash", content: "/profile select work" })).kind, "restart");
+  assert.deepEqual(calls, ["close-auth", "select:work", "reopen"]);
+});
+
+test("failed cleanup or owner cancellation before profile validation completes cannot select or reopen", async () => {
+  for (const cancel of [true, false]) {
+    const calls: string[] = []; const local = controls(calls);
+    let release!: () => void;
+    const checking = new Promise<void>(resolve => { release = resolve; });
+    local.profileList = async () => { await checking; return { current: "default", names: ["default", "work"] }; };
+    if (!cancel) local.close = async () => { throw new Error("private cleanup detail"); };
+    const f = fixture(local, async commit => { calls.push("switch"); await commit(); });
+    const pending = f.bridge.request({ type: "slash", content: "/profile select work" });
+    if (cancel) await f.bridge.close();
+    release(); const reply = await pending;
+    assert.equal(reply.ok, false); assert.doesNotMatch(JSON.stringify(reply), /private cleanup detail/);
+    assert.deepEqual(calls, cancel ? ["close-auth"] : []); assert.deepEqual(f.calls, ["dispose"]);
+  }
+});
+
 test("desktop local failures redact details and output is bounded", async () => {
   const local = controls([]); const f = fixture(local);
   local.auth = async () => { throw new Error("private access_token=fixture-secret"); };
@@ -305,20 +334,60 @@ test("real profile and session stores stay host-bound, return only public metada
     }),
   });
   const output = await local.sessions(); assert.match(output, new RegExp(saved.id)); assert.equal(output.split("\n").length, 1); assert.doesNotMatch(output, new RegExp(directory));
+  const listed = await local.sessionList?.();
+  assert.deepEqual(listed, [{ id: saved.id, provider: saved.provider, updatedAt: saved.updatedAt }]);
+  assert.doesNotMatch(JSON.stringify(listed), new RegExp(directory));
   assert.match(await local.createProfile("work"), /work/);
   assert.equal(await profiles.active(), "default");
+  assert.deepEqual(await local.profileList?.(), { current: "default", names: ["default", "work"] });
+  assert.doesNotMatch(JSON.stringify(await local.profileList?.()), new RegExp(directory));
+  assert.equal(local.isLoginPending?.(), false);
   assert.match(await local.login(), /ABCD-1234/);
+  assert.equal(local.isLoginPending?.(), true);
   assert.doesNotMatch(await local.auth(), /private/);
   await local.logout(); assert.equal(aborted, true); assert.equal(loggedOut, 1);
+  assert.equal(local.isLoginPending?.(), false);
   assert.equal(await local.auth(), "Not signed in.");
   await local.close(); await local.selectProfile("work"); assert.equal(await profiles.active(), "work");
+  await assert.rejects(local.profileList!());
   await assert.rejects(local.login());
 });
 
-test("desktop device flow uses real auth service with injected transport and never returns stored credentials", async (t) => {
+test("desktop login failure stays sanitized and a successful retry cannot leave stale status", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "desktop-login-status-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  let fail = true;
+  let authenticated = false;
+  const { controls: local } = createDesktopLocalControls({
+    profiles: createDragonsProfileStore({ configPath: join(directory, "config.json") }),
+    profileName: "default", sessions: createSessionStore(join(directory, "sessions")), workingDirectory: directory,
+    authOptions: {},
+    createAuth: () => ({
+      credentials: { getValidCredentials: async () => { assert.fail("status must not validate credentials"); } },
+      async login() { if (fail) throw new Error("private-login-error"); authenticated = true; },
+      async logout() { authenticated = false; },
+      async status() { return { authenticated }; },
+    }),
+  });
+  t.after(() => local.close());
+  assert.equal(await local.login(), "Sign-in cancelled or failed. Run /login to retry.");
+  assert.equal(local.isLoginPending?.(), false);
+  assert.equal(await local.auth(), "Sign-in cancelled or failed. Run /login to retry.");
+  fail = false;
+  assert.equal(await local.login(), "Signed in to ChatGPT Subscription.");
+  assert.equal(local.isLoginPending?.(), false);
+  assert.match(await local.auth(), /stored sign-in found/);
+  authenticated = false;
+  assert.equal(await local.auth(), "Not signed in.");
+  await local.logout();
+  assert.equal(await local.auth(), "Not signed in.");
+});
+
+for (const removed of [false, true]) test(`desktop device flow reports ${removed ? "externally removed" : "stored expired"} credentials without validating provider access`, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "desktop-auth-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   let saved: CodexCredentials | undefined;
+  let fetchCalls = 0;
   let completed!: () => void;
   const completion = new Promise<void>((resolve) => { completed = resolve; });
   const { controls: local } = createDesktopLocalControls({
@@ -331,6 +400,7 @@ test("desktop device flow uses real auth service with injected transport and nev
         remove: async () => { saved = undefined; }, storageDescription: async () => "fixture-memory",
       },
       fetchImpl: async (url) => {
+        fetchCalls++;
         const path = String(url);
         return Response.json(path.endsWith("/usercode") ? { user_code: "TEST-1234", device_auth_id: "fixture-device" }
           : path.endsWith("/deviceauth/token") ? { authorization_code: "fixture-authorization", code_verifier: "fixture-verifier" }
@@ -343,8 +413,17 @@ test("desktop device flow uses real auth service with injected transport and nev
   await completion;
   // Await the auth-service completion microtasks, not a timer or network.
   await new Promise<void>((resolve) => setImmediate(resolve));
-  assert.equal(await local.auth(), "Signed in to ChatGPT Subscription.");
   assert.equal(saved?.accessToken, "fixture-private-access");
+  saved = removed ? undefined : { ...saved!, expiresAt: "2000-01-01T00:00:00.000Z" };
+  const callsBeforeStatus = fetchCalls;
+  const status = await local.auth();
+  if (removed) assert.equal(status, "Not signed in.");
+  else {
+    assert.match(status, /stored sign-in found/);
+    assert.match(status, /Provider access has not been checked/);
+  }
+  assert.doesNotMatch(status, /fixture-private|fixture-memory|2000-01-01/);
+  assert.equal(fetchCalls, callsBeforeStatus, "status must not refresh or validate credentials");
   await local.logout(); assert.equal(saved, undefined);
   await local.close();
 });

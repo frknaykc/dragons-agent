@@ -9,6 +9,7 @@ import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { batchWorkspaceDirectory, createFileBatchQueue, inspectBatchLock } from '../dist/batch-queue.js';
 import { getDragonsConfigPath, saveDragonsConfig } from '../dist/config.js';
+import { requestDesktopQuit } from '../tests/acceptance/desktop-acceptance.mjs';
 
 assert.equal(process.argv.length, 3, 'Usage: node scripts/verify-desktop-installed-batch.mjs <executable>');
 const executable = resolve(process.argv[2]);
@@ -17,8 +18,10 @@ const home = join(root, 'home');
 let child, socket, server, evaluate, stage = 'setup', modelRequests = 0, modelError;
 const deadline = setTimeout(() => { child?.kill('SIGKILL'); process.exitCode = 1; }, 90_000);
 const prompts = ['Read packaged batch one', 'Read packaged batch two'];
+// Batch receives built-in READ tools, including workspace-bounded attachment
+// descriptors. Cron/goal/worker use their own narrower explicit tool lists.
 const readTools = new Set(['list_directory', 'read_file', 'search_files', 'grep', 'project_info',
-  'list_symbols', 'find_symbol', 'find_references', 'suggest_tests', 'review_changes', 'git_status', 'git_diff', 'git_log']);
+  'list_symbols', 'find_symbol', 'find_references', 'suggest_tests', 'review_changes', 'git_status', 'git_diff', 'git_log', 'attach_file']);
 
 async function launch() {
   const env = { HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, 'config'), APPDATA: join(home, 'config'),
@@ -44,7 +47,7 @@ async function launch() {
   let page;
   for (let i = 0; i < 100; i++) {
     const pages = await (await fetch(new URL('/json/list', debugging.replace(/^ws:/, 'http:')), { signal: AbortSignal.timeout(2000) })).json();
-    page = pages.find((entry) => entry.type === 'page' && entry.url.endsWith('/desktop/index.html'));
+    page = pages.find((entry) => entry.type === 'page' && entry.url.split('#', 1)[0].endsWith('/desktop/ui/index.html'));
     if (page) break;
     await new Promise((done) => setTimeout(done, 100));
   }
@@ -78,7 +81,7 @@ async function launch() {
   async function quit() {
     stage = 'quit';
     const exited = once(child, 'exit', { signal: AbortSignal.timeout(5000) });
-    socket.send(JSON.stringify({ id: ++sequence, method: 'Page.close' }));
+    requestDesktopQuit(child, socket, ++sequence);
     const [code, signal] = await exited;
     assert.equal(code, 0); assert.equal(signal, null);
     socket.close(); socket = undefined; child = undefined;
@@ -100,7 +103,8 @@ try {
       }
       const payload = JSON.parse(body);
       assert.equal(payload.messages.at(-1)?.content, prompts[modelRequests]);
-      assert.ok(payload.tools?.length && payload.tools.every((tool) => readTools.has(tool.function.name)));
+      assert.ok(payload.tools?.some((tool) => tool.function.name === 'read_file'));
+      assert.ok(payload.tools.every((tool) => readTools.has(tool.function.name)));
       const index = modelRequests++;
       response.writeHead(200, { 'content-type': 'text/event-stream' });
       response.end(`data: ${JSON.stringify({ id: 'fixture-batch', choices: [{ index: 0,

@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "minimum_chrome_version": "106",
+  "name": "Dragons Desktop Pair",
+  "version": "0.2.0",
+  "permissions": ["activeTab", "alarms", "nativeMessaging", "scripting", "storage"],
+  "optional_host_permissions": ["https://*/*"],
+  "incognito": "not_allowed",
+  "background": { "service_worker": "read-worker.mjs", "type": "module" },
+  "action": { "default_popup": "pair.html" }
+}

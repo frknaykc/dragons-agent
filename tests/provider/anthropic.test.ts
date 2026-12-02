@@ -44,7 +44,7 @@ test("Anthropic streams a completed tool use through the unchanged authorized ag
         ]);
       }
       return sse([
-        { type: "message_start", message: { id: "msg_final", usage: { input_tokens: 12 } } },
+        { type: "message_start", message: { id: "msg_final", usage: { input_tokens: 12, cache_creation_input_tokens: 2, cache_read_input_tokens: 4 } } },
         { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
         { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Completed safely." } },
         { type: "content_block_stop", index: 0 },
@@ -65,14 +65,16 @@ test("Anthropic streams a completed tool use through the unchanged authorized ag
   };
   const deltas: string[] = [];
 
-  const result = await runAgent({ task: "Inspect safely.", model, tools: [tool], onEvent: (event) => {
+  const totals: (number | undefined)[] = [];
+  const result = await runAgent({ task: "Inspect safely.", model, tools: [tool], onResponseUsage: (_id, total) => totals.push(total), onEvent: (event) => {
     if (event.type === "message_delta") deltas.push(event.text);
   } });
 
+  assert.deepEqual(totals, [undefined, 23]);
   assert.equal(result.finalText, "Completed safely.");
   assert.equal(executions, 1);
   assert.deepEqual(deltas, ["Completed safely."]);
-  assert.deepEqual(result.usage, { inputTokens: 12, outputTokens: 5 });
+  assert.deepEqual(result.usage, { inputTokens: 12, outputTokens: 5, totalTokens: 23 });
   assert.equal(requests.length, 2);
   assert.deepEqual(requests[0]?.messages, [{ role: "user", content: "Inspect safely." }]);
   assert.deepEqual(requests[1]?.messages, [

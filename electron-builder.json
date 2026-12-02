@@ -6,17 +6,21 @@
   "extraMetadata": { "main": "desktop/main.mjs", "author": "Furkan Aykaç" },
   "asar": true,
   "asarUnpack": ["**/*.node"],
+  "extraResources": [{ "from": "desktop/browser-image/seccomp_profile.json", "to": "browser/seccomp_profile.json" }],
   "npmRebuild": false,
+  "afterPack": "./scripts/stage-desktop-chrome.mjs",
+  "afterSign": "./scripts/verify-desktop-mac-boundary.mjs",
   "publish": null,
   "files": [
-    "desktop/main.mjs", "desktop/preload.cjs", "desktop/index.html", "desktop/renderer.js", "desktop/style.css",
+    "desktop/main.mjs", "desktop/preload.cjs", "desktop/ui/index.html", "desktop/ui/renderer.js", "desktop/ui/style.css",
+    "desktop/style.css", "desktop/icon.png", "desktop/chrome-pairing.mjs",
     "desktop/secret-prompt.mjs", "desktop/secret-preload.cjs", "desktop/secret.html", "desktop/secret.js",
-    "dist/**/*.js", "native/checkpoint-win32/build/Release/checkpoint_win32.node", "LICENSE", "package.json",
+    "dist/**/*.js", "dist/remote/dashboard.html", "dist/remote/dashboard.css", "native/checkpoint-win32/build/Release/checkpoint_win32.node", "LICENSE", "package.json",
     "!dist/**/*.test.js", "!dist/acceptance-*.js", "!dist/provider-acceptance.js",
     "!dist/live-smoke.js", "!dist/chatgpt-stream-trace.js", "!dist/mcp-mock-server.js", "!dist/mcp-official-sdk-server.js"
   ],
-  "mac": { "target": ["dmg", "zip"], "category": "public.app-category.developer-tools", "identity": "-", "notarize": false },
-  "win": { "target": ["nsis"] },
+  "mac": { "target": ["dmg", "zip"], "icon": "desktop/icon.icns", "category": "public.app-category.developer-tools", "identity": "-", "hardenedRuntime": true, "notarize": false, "signIgnore": ["/Resources/chrome-pair/read-review-helper$"] },
+  "win": { "target": ["nsis"], "icon": "desktop/icon.ico" },
   "nsis": { "oneClick": false, "perMachine": false, "allowToChangeInstallationDirectory": true, "deleteAppDataOnUninstall": false },
-  "linux": { "target": ["AppImage", "deb"], "category": "Development", "maintainer": "Furkan Aykaç" }
+  "linux": { "target": ["AppImage", "deb"], "icon": "desktop/icon.png", "category": "Development", "maintainer": "Furkan Aykaç" }
 }

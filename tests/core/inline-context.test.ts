@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import test, { type TestContext } from "node:test";
-import { parseInlineReferences, resolveInlineContext } from "../../dist/inline-context.js";
+import { parseInlineReferences, resolveInlineContext, resolveInlineImage } from "../../dist/inline-context.js";
+import { createCanvas } from "@napi-rs/canvas";
 import { runAgent, AgentRunCancelledError } from "../../dist/agent.js";
 
 async function fixture(t: TestContext) {
@@ -73,6 +74,90 @@ test("runAgent only resolves opt-in user text once, never subsequent model/tool 
   } } });
   assert.equal(tasks.length, 2); assert.equal(tasks[0], tasks[1]); assert.match(tasks[0]!, /Selected content/);
   await runAgent({ task: "@file(missing)", workingDirectory: root, tools: [], model: { async respond(r) { assert.equal(r.task, "@file(missing)"); return { responseId: "3", text: "done", toolCalls: [] }; } } });
+});
+
+test("image reference loads normalized bounded PNG only on the first model turn", async (t) => {
+  const root = await fixture(t);
+  const canvas = createCanvas(8, 8);
+  canvas.getContext("2d").fillRect(0, 0, 8, 8);
+  await writeFile(join(root, "sample.png"), canvas.toBuffer("image/png"));
+  assert.deepEqual(parseInlineReferences("Look @image(sample.png)"), [{ kind: "image", value: "sample.png" }]);
+  const image = await resolveInlineImage(root, "sample.png", signal());
+  assert.match(image.dataUrl, /^data:image\/png;base64,/);
+  assert.ok(Buffer.from(image.dataUrl.split(",")[1]!, "base64").subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])));
+  const requests: Array<{ image?: { dataUrl: string }; task: string }> = [];
+  await runAgent({ task: "Describe @image(sample.png)", workingDirectory: root, inlineContextReferences: true, tools: [], model: {
+    acceptsImageInput: true,
+    async respond(request) {
+      requests.push({ image: request.image, task: request.task });
+      return requests.length === 1
+        ? { responseId: "first", text: "", toolCalls: [{ callId: "missing", name: "none", arguments: "{}" }] }
+        : { responseId: "second", text: "done", toolCalls: [] };
+    },
+  } });
+  assert.equal(requests.length, 2);
+  assert.match(requests[0]!.image!.dataUrl, /^data:image\/png;base64,/);
+  assert.equal(requests[1]!.image, undefined);
+  assert.equal(requests[0]!.task, requests[1]!.task);
+  assert.doesNotMatch(requests[0]!.task, /base64/);
+});
+
+test("clipboard image requires explicit selection and shares PNG validation without persisting pixels", async (t) => {
+  const root = await fixture(t);
+  const canvas = createCanvas(12, 9);
+  canvas.getContext("2d").fillRect(0, 0, 12, 9);
+  const bytes = canvas.toBuffer("image/png");
+  assert.deepEqual(parseInlineReferences("Describe @image(clipboard)"), [{ kind: "image", value: "clipboard" }]);
+  let reads = 0;
+  const image = await resolveInlineImage(root, "clipboard", signal(), async () => { reads++; return bytes; });
+  assert.equal(reads, 1);
+  assert.match(image.dataUrl, /^data:image\/png;base64,/);
+  assert.doesNotMatch(image.dataUrl, /@image/);
+  await assert.rejects(resolveInlineImage(root, "clipboard", signal(), async () => Buffer.from("not png")), /invalid PNG/);
+  await assert.rejects(resolveInlineImage(root, "clipboard", signal(), async () => Buffer.alloc(2 * 1024 * 1024 + 1)), /2 MiB/);
+  const controller = new AbortController(); controller.abort();
+  await assert.rejects(resolveInlineImage(root, "clipboard", controller.signal, async () => { reads++; return bytes; }));
+  assert.equal(reads, 1);
+});
+
+test("JPEG is decoded to metadata-free PNG and oversized pixel claims are rejected", async (t) => {
+  const root = await fixture(t);
+  const canvas = createCanvas(16, 12);
+  canvas.getContext("2d").fillRect(0, 0, 16, 12);
+  const jpeg = canvas.toBuffer("image/jpeg");
+  const metadata = Buffer.from("fixture-private-metadata");
+  const segment = Buffer.concat([Buffer.from([0xff, 0xe1, 0, metadata.length + 2]), metadata]);
+  await writeFile(join(root, "photo.jpg"), Buffer.concat([jpeg.subarray(0, 2), segment, jpeg.subarray(2)]));
+  const image = await resolveInlineImage(root, "photo.jpg", signal());
+  assert.doesNotMatch(Buffer.from(image.dataUrl.split(",")[1]!, "base64").toString("latin1"), /fixture-private-metadata/);
+  const oversized = Buffer.from(canvas.toBuffer("image/png"));
+  oversized.writeUInt32BE(4096, 16); oversized.writeUInt32BE(4096, 20);
+  await writeFile(join(root, "oversized.png"), oversized);
+  await assert.rejects(resolveInlineImage(root, "oversized.png", signal()), /pixel/);
+  const controller = new AbortController(); controller.abort();
+  await assert.rejects(resolveInlineImage(root, "photo.jpg", controller.signal));
+});
+
+test("image reference rejects links, malformed images, huge files and unsupported models before sending", async (t) => {
+  const root = await fixture(t);
+  await writeFile(join(root, "bad.png"), "not an image");
+  await writeFile(join(root, "huge.png"), Buffer.alloc(2 * 1024 * 1024 + 1));
+  await symlink("bad.png", join(root, "linked.png"));
+  await link(join(root, "bad.png"), join(root, "hard.png"));
+  for (const path of ["../bad.png", ".env", "linked.png", "hard.png", "bad.png", "huge.png", "missing.png"]) {
+    await assert.rejects(resolveInlineImage(root, path, signal()), /Inline context/);
+  }
+  let calls = 0;
+  await assert.rejects(runAgent({ task: "@image(bad.png)", workingDirectory: root, inlineContextReferences: true, tools: [], model: {
+    async respond() { calls++; return { responseId: "a", text: "", toolCalls: [] }; },
+  } }), /does not support image input/);
+  assert.equal(calls, 0);
+  await assert.rejects(runAgent({ task: "@image(bad.png)", workingDirectory: root, inlineContextReferences: true, tools: [], model: {
+    acceptsImageInput: true,
+    async respond() { calls++; return { responseId: "b", text: "", toolCalls: [] }; },
+  } }), /Inline context/);
+  assert.equal(calls, 0);
+  assert.throws(() => parseInlineReferences("@image(one.png) @image(two.png)"), /one image/);
 });
 
 test("URL consent fails closed before any model turn and cancellation prevents context work", async (t) => {

@@ -14,7 +14,7 @@ export type ProviderFallbackConfiguration = Readonly<{
 export type AdoptFallbackIdentity = (target: ProviderFallbackTarget) => Promise<boolean>;
 
 function fresh(request: AgentRequest): boolean {
-  return request.conversationResponseId === undefined && request.previousResponseId === undefined
+  return !request.recoveredConversation && request.conversationResponseId === undefined && request.previousResponseId === undefined
     && request.continuationState === undefined && request.toolOutputs.length === 0;
 }
 
@@ -27,6 +27,7 @@ export function createFallbackModel(primary: AgentModel, targets: readonly Provi
   let busy = false;
   let blocked = false;
   return {
+    ...(primary.acceptsImageInput ? { acceptsImageInput: true as const } : {}),
     async respond(request, onTextDelta) {
       if (busy || blocked) throw new Error("Fallback model cannot be reused after an incomplete identity transition or concurrently.");
       const eligible = !called && fresh(request);
@@ -41,7 +42,7 @@ export function createFallbackModel(primary: AgentModel, targets: readonly Provi
             return await selected.respond(request, delta);
           } catch (error) {
             const failure = getProviderRequestFailure(error);
-            if (!eligible || streamed || outputStarted() || request.signal?.aborted || isAbortError(error)
+            if (!eligible || request.image || streamed || outputStarted() || request.signal?.aborted || isAbortError(error)
               || failure?.phase !== "pre-stream" || failure.source !== "http" || !failure.httpRetryable
               || next >= targets.length) throw error;
             // Recheck because adapters receive the request object by reference.

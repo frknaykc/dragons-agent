@@ -3,6 +3,7 @@ import { chmod, lstat, mkdir, readFile, realpath, rename, rm, stat, writeFile } 
 import { join } from "node:path";
 
 import { joinPlatformPath } from "./platform-path.js";
+import { withStoreMutationLock } from "./store-mutation-lock.js";
 import type { AgentTool } from "./tools.js";
 
 export const MEMORY_STORAGE_VERSION = 1;
@@ -103,8 +104,8 @@ export type MemoryStore = {
   rejectSuggestion(id: string): Promise<boolean>;
   list(scope?: MemoryScope): Promise<DragonsMemory[]>;
   get(id: string, scope?: MemoryScope): Promise<DragonsMemory | undefined>;
-  delete(id: string, scope?: MemoryScope): Promise<boolean>;
-  update(id: string, input: { body: string }, scope?: MemoryScope): Promise<DragonsMemory | undefined>;
+  delete(id: string, scope?: MemoryScope, expectedRevision?: string): Promise<boolean>;
+  update(id: string, input: { body: string }, scope?: MemoryScope, expectedRevision?: string): Promise<DragonsMemory | undefined>;
   expire(id: string, expiresAt: string, scope?: MemoryScope): Promise<boolean>;
   cleanup(scope?: MemoryScope): Promise<{ removed: number }>;
 };
@@ -338,6 +339,17 @@ function normalizedInput(input: MemoryInput | string): MemoryInput {
   return typeof input === "string" ? { body: input, scope: { kind: "USER" } } : input;
 }
 
+/** Revision of the complete visible record, compared under the storage mutation lock. */
+export function memoryRevision(memory: DragonsMemory): string {
+  return createHash("sha256").update(JSON.stringify(memory)).digest("hex");
+}
+
+function checkRevision(memory: DragonsMemory | undefined, revision: string | undefined): void {
+  if (revision !== undefined && (!memory || !/^[a-f0-9]{64}$/.test(revision) || memoryRevision(memory) !== revision)) {
+    throw new Error("Memory changed since inspection.");
+  }
+}
+
 export function createMemoryStore(directory: string, options: MemoryStoreOptions = {}): MemoryStore {
   const now = options.now ?? (() => new Date());
   const createId = options.createId ?? randomUUID;
@@ -357,14 +369,16 @@ export function createMemoryStore(directory: string, options: MemoryStoreOptions
       if (containsLikelySecret(memoryInput.body)) throw new Error("Memory body appears to contain a secret and was not saved.");
       if (!isMemoryScope(memoryInput.scope)) throw new Error("Memory scope is invalid.");
       await ensureMemoryDirectory(directory);
-      const storage = await readStorage(directory, maxBodyCharacters);
-      if (activeMemories(storage).length >= maxRecords) throw new Error(`Memory record limit of ${maxRecords} reached.`);
-      const id = createId();
-      if (!isSafeMemoryId(id)) throw new Error("Unable to create a valid Dragons memory ID.");
-      if (storage.events.some((event) => event.type === "add" && event.id === id)) throw new Error("Unable to create a unique Dragons memory ID.");
-      const memory: DragonsMemory = { id, body: memoryInput.body, createdAt: now().toISOString(), scope: memoryInput.scope, provenance: "MANUAL" };
-      await writeStorage(directory, { ...storage, events: [...storage.events, { type: "add", ...memory }] });
-      return memory;
+      return withStoreMutationLock(directory, ".memory.lock", async () => {
+        const storage = await readStorage(directory, maxBodyCharacters);
+        if (activeMemories(storage).length >= maxRecords) throw new Error(`Memory record limit of ${maxRecords} reached.`);
+        const id = createId();
+        if (!isSafeMemoryId(id)) throw new Error("Unable to create a valid Dragons memory ID.");
+        if (storage.events.some((event) => event.type === "add" && event.id === id)) throw new Error("Unable to create a unique Dragons memory ID.");
+        const memory: DragonsMemory = { id, body: memoryInput.body, createdAt: now().toISOString(), scope: memoryInput.scope, provenance: "MANUAL" };
+        await writeStorage(directory, { ...storage, events: [...storage.events, { type: "add", ...memory }] });
+        return memory;
+      });
     },
 
     async suggest(input): Promise<PendingMemorySuggestion> {
@@ -398,20 +412,23 @@ export function createMemoryStore(directory: string, options: MemoryStoreOptions
 
     async acceptSuggestion(id): Promise<DragonsMemory | undefined> {
       if (!isSafeMemoryId(id)) return undefined;
-      const suggestion = pendingSuggestions.get(id);
-      if (!suggestion) return undefined;
+      if (!pendingSuggestions.has(id)) return undefined;
       await ensureMemoryDirectory(directory);
-      const storage = await readStorage(directory, maxBodyCharacters);
-      if (activeMemories(storage).length >= maxRecords) throw new Error(`Memory record limit of ${maxRecords} reached.`);
-      const memoryId = createId();
-      if (!isSafeMemoryId(memoryId) || storage.events.some((event) => event.type === "add" && event.id === memoryId)) throw new Error("Unable to create a unique Dragons memory ID.");
-      const memory: DragonsMemory = { id: memoryId, body: suggestion.body, createdAt: now().toISOString(), scope: suggestion.scope, provenance: "ACCEPTED_SUGGESTION" };
-      await writeStorage(directory, {
-        ...storage,
-        events: [...storage.events, { type: "add", ...memory }],
+      return withStoreMutationLock(directory, ".memory.lock", async () => {
+        const suggestion = pendingSuggestions.get(id);
+        if (!suggestion) return undefined;
+        const storage = await readStorage(directory, maxBodyCharacters);
+        if (activeMemories(storage).length >= maxRecords) throw new Error(`Memory record limit of ${maxRecords} reached.`);
+        const memoryId = createId();
+        if (!isSafeMemoryId(memoryId) || storage.events.some((event) => event.type === "add" && event.id === memoryId)) throw new Error("Unable to create a unique Dragons memory ID.");
+        const memory: DragonsMemory = { id: memoryId, body: suggestion.body, createdAt: now().toISOString(), scope: suggestion.scope, provenance: "ACCEPTED_SUGGESTION" };
+        await writeStorage(directory, {
+          ...storage,
+          events: [...storage.events, { type: "add", ...memory }],
+        });
+        pendingSuggestions.delete(id);
+        return memory;
       });
-      pendingSuggestions.delete(id);
-      return memory;
     },
 
     async rejectSuggestion(id): Promise<boolean> {
@@ -437,46 +454,54 @@ export function createMemoryStore(directory: string, options: MemoryStoreOptions
       return (await this.list(scope)).find((memory) => memory.id === id);
     },
 
-    async delete(id, scope): Promise<boolean> {
+    async delete(id, scope, expectedRevision): Promise<boolean> {
       if (!isSafeMemoryId(id)) return false;
       await ensureMemoryDirectory(directory);
-      const storage = await readStorage(directory, maxBodyCharacters);
-      const memory = activeMemories(storage, scope).find((candidate) => candidate.id === id);
-      if (!memory) return false;
-      await writeStorage(directory, {
-        ...storage,
-        events: [...storage.events, { type: "delete", id, createdAt: now().toISOString(), scope: memory.scope }],
+      return withStoreMutationLock(directory, ".memory.lock", async () => {
+        const storage = await readStorage(directory, maxBodyCharacters);
+        const memory = activeMemories(storage, scope).find((candidate) => candidate.id === id);
+        checkRevision(memory, expectedRevision);
+        if (!memory) return false;
+        await writeStorage(directory, {
+          ...storage,
+          events: [...storage.events, { type: "delete", id, createdAt: now().toISOString(), scope: memory.scope }],
+        });
+        return true;
       });
-      return true;
     },
 
-    async update(id, input, scope): Promise<DragonsMemory | undefined> {
+    async update(id, input, scope, expectedRevision): Promise<DragonsMemory | undefined> {
       if (!isSafeMemoryId(id)) return undefined;
       if (!validBody(input.body, maxBodyCharacters)) throw new Error(`Memory body must be non-empty and no longer than ${maxBodyCharacters} characters.`);
       if (containsLikelySecret(input.body)) throw new Error("Memory body appears to contain a secret and was not saved.");
       await ensureMemoryDirectory(directory);
-      const storage = await readStorage(directory, maxBodyCharacters);
-      const memory = activeMemories(storage, scope).find((candidate) => candidate.id === id);
-      if (!memory) return undefined;
-      await writeStorage(directory, {
-        ...storage,
-        events: [...storage.events, { type: "update", id, body: input.body, createdAt: now().toISOString(), scope: memory.scope }],
+      return withStoreMutationLock(directory, ".memory.lock", async () => {
+        const storage = await readStorage(directory, maxBodyCharacters);
+        const memory = activeMemories(storage, scope).find((candidate) => candidate.id === id);
+        checkRevision(memory, expectedRevision);
+        if (!memory) return undefined;
+        await writeStorage(directory, {
+          ...storage,
+          events: [...storage.events, { type: "update", id, body: input.body, createdAt: now().toISOString(), scope: memory.scope }],
+        });
+        return { ...memory, body: input.body, scope: { ...memory.scope } as MemoryScope };
       });
-      return { ...memory, body: input.body, scope: { ...memory.scope } as MemoryScope };
     },
 
     async expire(id, expiresAt, scope): Promise<boolean> {
       const normalizedExpiresAt = normalizedExpirationTimestamp(expiresAt);
       if (!isSafeMemoryId(id) || !normalizedExpiresAt) return false;
       await ensureMemoryDirectory(directory);
-      const storage = await readStorage(directory, maxBodyCharacters);
-      const memory = activeMemories(storage, scope).find((candidate) => candidate.id === id);
-      if (!memory) return false;
-      await writeStorage(directory, {
-        ...storage,
-        events: [...storage.events, { type: "expire", id, expiresAt: normalizedExpiresAt, createdAt: now().toISOString(), scope: memory.scope }],
+      return withStoreMutationLock(directory, ".memory.lock", async () => {
+        const storage = await readStorage(directory, maxBodyCharacters);
+        const memory = activeMemories(storage, scope).find((candidate) => candidate.id === id);
+        if (!memory) return false;
+        await writeStorage(directory, {
+          ...storage,
+          events: [...storage.events, { type: "expire", id, expiresAt: normalizedExpiresAt, createdAt: now().toISOString(), scope: memory.scope }],
+        });
+        return true;
       });
-      return true;
     },
 
     async cleanup(scope): Promise<{ removed: number }> {
@@ -487,18 +512,20 @@ export function createMemoryStore(directory: string, options: MemoryStoreOptions
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return { removed: 0 };
         throw error;
       }
-      const storage = await readStorage(directory, maxBodyCharacters);
-      const timestamp = now().getTime();
-      const expired = activeMemories(storage, scope).filter((memory) => !isUnexpired(memory, timestamp));
-      if (expired.length === 0) return { removed: 0 };
-      await writeStorage(directory, {
-        ...storage,
-        events: [
-          ...storage.events,
-          ...expired.map((memory) => ({ type: "delete" as const, id: memory.id, createdAt: now().toISOString(), scope: memory.scope })),
-        ],
+      return withStoreMutationLock(directory, ".memory.lock", async () => {
+        const storage = await readStorage(directory, maxBodyCharacters);
+        const timestamp = now().getTime();
+        const expired = activeMemories(storage, scope).filter((memory) => !isUnexpired(memory, timestamp));
+        if (expired.length === 0) return { removed: 0 };
+        await writeStorage(directory, {
+          ...storage,
+          events: [
+            ...storage.events,
+            ...expired.map((memory) => ({ type: "delete" as const, id: memory.id, createdAt: now().toISOString(), scope: memory.scope })),
+          ],
+        });
+        return { removed: expired.length };
       });
-      return { removed: expired.length };
     },
   };
 }

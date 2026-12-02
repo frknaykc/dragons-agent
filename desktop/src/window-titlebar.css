@@ -1,0 +1,24 @@
+@reference "./style.css";
+
+/* Native traffic lights remain at main.mjs's offset. Only blank space drags. */
+.window-titlebar {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  height: 44px;
+  min-height: 44px;
+  padding: 0 var(--space-12);
+  border-bottom: var(--border-width) var(--border-style) var(--color-border);
+  background: var(--color-background);
+  user-select: none;
+  -webkit-app-region: drag;
+  app-region: drag;
+}
+.macos-titlebar { padding-left: 84px; }
+.titlebar-controls { display: flex; align-items: center; gap: var(--space-5); -webkit-app-region: no-drag; app-region: no-drag; }
+.titlebar-spacer { flex: 1; min-width: var(--space-16); }
+.window-titlebar button { -webkit-app-region: no-drag; app-region: no-drag; }
+.window-titlebar .command-trigger { font-size: var(--text-caption); color: var(--color-muted-foreground); border: 0; }
+@media (width <= theme(--breakpoint-compact)) { .window-titlebar .command-trigger kbd { display: none; } }

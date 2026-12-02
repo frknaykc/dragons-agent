@@ -1,17 +1,31 @@
 import { isAbsolute } from "node:path";
 import type { PlanMutationSource, PlanTaskStatus } from "../plan.js";
 import { DEFAULT_PROVIDER_IDS, type ProviderId } from "../provider/registry.js";
+import { parseVoiceCommand, type VoiceCommand } from "./voice-commands.js";
+import { parseSkillsHubCommand, type SkillsHubCliCommand } from "./skills-hub-command.js";
+import { isSkillAuthoringAction, parseSkillAuthoringCommand, type SkillAuthoringCommand } from "./skill-authoring-command.js";
+import { parseLearningCommand, type LearningCommand } from "./skills-learning-command.js";
+import { parsePluginsCommand, type PluginsCliCommand } from "./plugins-command.js";
+import { parseSessionSnapshotCommand, type SessionSnapshotCliCommand } from "./session-snapshot-command.js";
 
 export type ProviderName = ProviderId;
 
 
 export type CliCommand =
+  | SessionSnapshotCliCommand
+  | PluginsCliCommand
+  | SkillsHubCliCommand
+  | SkillAuthoringCommand
+  | LearningCommand
+  | VoiceCommand
+  | { kind: "model" }
   | { kind: "tui"; provider?: ProviderName; model?: string; resume?: string }
   | { kind: "run"; provider: ProviderName; model?: string; prompt?: string }
   | { kind: "auth"; action: "login" | "status" | "logout" }
   | { kind: "profile"; action: "show" | "list" }
   | { kind: "profile"; action: "create" | "select"; name: string }
   | { kind: "config"; action: "show" }
+  | { kind: "config"; action: "get"; key: "provider" | "model" | "localEndpoint"; provider?: ProviderName }
   | { kind: "config"; action: "set-provider"; provider: ProviderName }
   | { kind: "config"; action: "set-model"; provider: ProviderName; model: string }
   | { kind: "config"; action: "set-local-endpoint"; endpoint: string }
@@ -145,6 +159,16 @@ function parsePlanCommand(arguments_: string[]): Extract<CliCommand, { kind: "pl
 
 export function parseCliCommand(arguments_: string[], providerIds: readonly ProviderId[] = DEFAULT_PROVIDER_IDS): CliCommand {
   const forwardedArguments = arguments_[0] === "--" ? arguments_.slice(1) : arguments_;
+  if (forwardedArguments[0] === "chat") return parseRunCommand(forwardedArguments.slice(1), providerIds);
+  if (forwardedArguments[0] === "model") {
+    if (forwardedArguments.length === 1) return { kind: "model" };
+    throw new Error("Use dragons model for the interactive picker, or dragons config set-model <provider> <model>.");
+  }
+  if (forwardedArguments[0] === "sessions") return parseCliCommand(["session", ...(forwardedArguments.length === 1 ? ["list"] : forwardedArguments.slice(1))], providerIds);
+  if (forwardedArguments[0] === "plugins") return parsePluginsCommand(forwardedArguments.slice(1));
+  if (["setup", "tools", "gateway", "worktree"].includes(forwardedArguments[0] ?? "")) {
+    throw new Error(`dragons ${forwardedArguments[0]} is not implemented as a startup command. Use dragons --help for available commands${forwardedArguments[0] === "worktree" ? "; worktrees are managed inside the CLI with /worktree create <name> or /worktree select <name>" : ""}.`);
+  }
   if (forwardedArguments[0] === "--tui") {
     const command: Extract<CliCommand, { kind: "tui" }> = { kind: "tui" };
     const seen = new Set<string>();
@@ -162,6 +186,7 @@ export function parseCliCommand(arguments_: string[], providerIds: readonly Prov
     if (command.resume && (command.provider || command.model)) throw new Error("TUI resume uses the saved provider and model; overrides are not allowed.");
     return command;
   }
+  if (forwardedArguments[0] === "voice") return parseVoiceCommand(forwardedArguments);
   if (forwardedArguments[0] === "plan") return parsePlanCommand(forwardedArguments);
   if (forwardedArguments[0] === "cron") {
     const action = forwardedArguments[1];
@@ -216,6 +241,9 @@ export function parseCliCommand(arguments_: string[], providerIds: readonly Prov
     throw new Error("Use dragons memory list [user|project], show <id> [user|project], add [user|project] <body>, suggest [user|project] <body>, update <id> [user|project] <body>, expire <id> <ISO-8601> [user|project], cleanup [user|project], or delete <id> [user|project].");
   }
   if (forwardedArguments[0] === "skills") {
+    if (isSkillAuthoringAction(forwardedArguments[1])) return parseSkillAuthoringCommand(forwardedArguments.slice(1));
+    if (forwardedArguments[1] === "learning") return parseLearningCommand(forwardedArguments.slice(2));
+    if (forwardedArguments[1] === "hub") return parseSkillsHubCommand(forwardedArguments.slice(2));
     if (forwardedArguments[1] === "list" && forwardedArguments.length === 2) return { kind: "skills", action: "list" };
     if (forwardedArguments[1] === "show" && forwardedArguments[2] && (forwardedArguments.length === 3 || (forwardedArguments.length === 4 && forwardedArguments[3] === "project"))) return { kind: "skills", action: "show", id: forwardedArguments[2], ...(forwardedArguments[3] === "project" ? { scope: "project" } : {}) };
     if ((forwardedArguments[1] === "activate" || forwardedArguments[1] === "deactivate") && forwardedArguments[2] && forwardedArguments[3] === "--session" && forwardedArguments[4] && forwardedArguments.length === 5) {
@@ -227,6 +255,7 @@ export function parseCliCommand(arguments_: string[], providerIds: readonly Prov
     throw new Error("Use dragons skills list, dragons skills show <id> [project], or dragons skills activate|deactivate <id> [project] --session <id>.");
   }
   if (forwardedArguments[0] === "session") {
+    if (forwardedArguments[1] === "snapshot") return parseSessionSnapshotCommand(forwardedArguments.slice(2), providerIds);
     if (forwardedArguments[1] === "list" && forwardedArguments.length === 2) return { kind: "session", action: "list" };
     if ((forwardedArguments[1] === "resume" || forwardedArguments[1] === "show" || forwardedArguments[1] === "delete") && forwardedArguments[2] && forwardedArguments.length === 3) {
       return { kind: "session", action: forwardedArguments[1], id: forwardedArguments[2] };
@@ -234,6 +263,18 @@ export function parseCliCommand(arguments_: string[], providerIds: readonly Prov
     throw new Error("Use dragons session list, dragons session show <id>, dragons session delete <id>, or dragons session resume <id>.");
   }
   if (forwardedArguments[0] === "config") {
+    const [, action, key, value] = forwardedArguments;
+    const modelProvider = key?.startsWith("models.") ? providerFrom(key.slice(7), providerIds) : undefined;
+    if (action === "get" && forwardedArguments.length === 3) {
+      if (modelProvider) return { kind: "config", action: "get", key: "model", provider: modelProvider };
+      if (key === "provider" || key === "model" || key === "localEndpoint") return { kind: "config", action: "get", key };
+    }
+    if (action === "set" && value?.trim() && forwardedArguments.length === 4) {
+      if (key === "provider") return { kind: "config", action: "set-provider", provider: providerFrom(value, providerIds) };
+      if (modelProvider) return { kind: "config", action: "set-model", provider: modelProvider, model: value.trim() };
+      if (key === "localEndpoint") return { kind: "config", action: "set-local-endpoint", endpoint: value.trim() };
+    }
+    if (action === "get" || action === "set") throw new Error("Use dragons config get <provider|model|models.PROVIDER|localEndpoint> or config set <provider|models.PROVIDER|localEndpoint> <value>. Credentials are not config values.");
     if (forwardedArguments[1] === "show" && forwardedArguments.length === 2) return { kind: "config", action: "show" };
     if (forwardedArguments[1] === "set-provider" && forwardedArguments[2] && forwardedArguments.length === 3) return { kind: "config", action: "set-provider", provider: providerFrom(forwardedArguments[2], providerIds) };
     if (forwardedArguments[1] === "set-model" && forwardedArguments[2] && forwardedArguments[3]?.trim() && forwardedArguments.length === 4) return { kind: "config", action: "set-model", provider: providerFrom(forwardedArguments[2], providerIds), model: forwardedArguments[3].trim() };

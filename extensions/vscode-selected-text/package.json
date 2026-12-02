@@ -1,0 +1,15 @@
+{
+  "name": "dragons-selected-text",
+  "displayName": "Dragons Selected Text",
+  "description": "Save an editor selection as a local document for review in Dragons Desktop.",
+  "version": "0.1.0",
+  "private": true,
+  "publisher": "dragons-agent",
+  "engines": { "vscode": "^1.85.0" },
+  "extensionKind": ["ui"],
+  "main": "./extension.cjs",
+  "contributes": {
+    "commands": [{ "command": "dragons.exportSelectedText", "title": "Dragons: Export Selection for Desktop Review", "enablement": "editorHasSelection" }],
+    "menus": { "editor/context": [{ "command": "dragons.exportSelectedText", "when": "editorHasSelection", "group": "9_cutcopypaste" }] }
+  }
+}

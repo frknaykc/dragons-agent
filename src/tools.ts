@@ -1,7 +1,19 @@
 import { spawn } from "node:child_process";
 import { lstat, readdir, readFile, realpath, stat, unlink, writeFile } from "node:fs/promises";
+import type { ExecutionBackend, ExecutionRequest } from "./execution-backend.js";
+import { createHostEgressTool, type HostEgressOptions } from "./host-egress.js";
+import { createWebResearchTools, type WebResearchOptions } from "./web-research.js";
+import { createSpecializedSearchTools, type SpecializedSearchOptions } from "./specialized-search.js";
+import { createComputerUseTools, type ComputerUseOptions } from "./computer-use.js";
+import { createConfiguredBrowserTools } from "./configured-browser-tools.js";
+import type { BrowserConfig } from "./config.js";
 import { readOnlyGit } from "./read-only-git.js";
-import { dirname, relative, resolve, sep } from "node:path";
+import { extractNotebookSource } from "./notebook-extraction.js";
+import { extractDocument, isDocument, MAX_DOCUMENT_BYTES } from "./document-extraction.js";
+import { createAttachmentTool } from "./artifacts.js";
+import { createImageGenerationTool } from "./image-generation-tool.js";
+import type { ImageGenerator } from "./image-generation.js";
+import { dirname, extname, relative, resolve, sep } from "node:path";
 
 import { SessionCheckpoints, type FileMutation } from "./checkpoint.js";
 import { preparePatch } from "./apply-patch.js";
@@ -14,6 +26,8 @@ import { formatTestRecommendations, suggestTests } from "./test-intelligence.js"
 export type ToolResult = {
   ok: boolean;
   output: string;
+  /** Runtime-only, bounded, trusted local artifact for terminal presentation. Never sent to the model. */
+  artifact?: { path: string; absolutePath: string; mimeType: string; bytes: number; preview?: string };
   /** Runtime-only mutation evidence. Providers receive only output. */
   changedPaths?: string[];
   /** Bounded, redacted language-server report for presentation. */
@@ -36,6 +50,8 @@ export type ToolInputSchema = {
 export type AgentTool = {
   name: string;
   operation: ToolOperation;
+  /** Host-defined policy: ignore cached session approvals and request authority for each call. */
+  approvalMode?: "per_call";
   description: string;
   inputSchema: ToolInputSchema;
   execute(input: unknown, options?: ToolExecutionOptions): Promise<ToolResult>;
@@ -54,6 +70,20 @@ export type CodingToolOptions = {
   shellTimeoutMilliseconds?: number;
   maxShellOutputBytes?: number;
   maxToolOutputBytes?: number;
+  /** Trusted host only; READ/WRITE tools always remain in the local workspace. */
+  executionBackend?: ExecutionBackend;
+  /** Optional fixed host-side HTTPS services; never forwarded to the isolated shell. */
+  hostEgress?: HostEgressOptions;
+  /** Trusted host opt-in: search provider credentials and public URL extraction policy. */
+  webResearch?: WebResearchOptions;
+  /** Trusted host opt-in: provider-specific search, never from model arguments. */
+  specializedSearch?: SpecializedSearchOptions;
+  /** Trusted host opt-in: pinned Docker image and fixed public HTTPS origins. */
+  browser?: BrowserConfig;
+  /** Trusted host opt-in: image bytes are generated only after runtime WRITE approval. */
+  imageGenerator?: ImageGenerator;
+  /** Trusted host opt-in: desktop driver and fresh per-action user consent. */
+  computerUse?: ComputerUseOptions;
 };
 
 export type ReadToolOptions = {
@@ -233,13 +263,12 @@ async function readGit(workspace: string, arguments_: string[], maxBytes: number
   }
 }
 
-function runShellCommand(
-  command: string,
-  workingDirectory: string,
-  options: Required<CodingToolOptions>,
-  signal?: AbortSignal,
-  onTimeout?: () => void,
-): Promise<ToolResult> {
+function runShellCommand(request: ExecutionRequest): Promise<ToolResult> {
+  const { command, workingDirectory, signal, onTimeout } = request;
+  const options = {
+    shellTimeoutMilliseconds: request.timeoutMilliseconds,
+    maxShellOutputBytes: request.maxOutputBytes,
+  };
   if (signal?.aborted) return Promise.resolve({ ok: false, output: "Command cancelled." });
 
   return new Promise((resolveResult) => {
@@ -355,6 +384,8 @@ function runShellCommand(
     });
   });
 }
+
+const localExecutionBackend: ExecutionBackend = { execute: runShellCommand };
 
 async function collectMatchingFiles(
   workspace: string,
@@ -506,7 +537,7 @@ export async function createReadTools(
     {
       name: "read_file",
       operation: "READ",
-      description: "Read a UTF-8 text file at a project-relative path.",
+      description: "Read a workspace text file, Jupyter notebook, PDF, Office, OpenDocument, or EPUB as bounded text.",
       inputSchema: {
         type: "object",
         properties: {
@@ -520,7 +551,7 @@ export async function createReadTools(
         required: ["path"],
         additionalProperties: false,
       },
-      async execute(input: unknown): Promise<ToolResult> {
+      async execute(input: unknown, executionOptions?: ToolExecutionOptions): Promise<ToolResult> {
         const requestedPath = requiredString(input, "path");
         if (typeof requestedPath !== "string") {
           return requestedPath;
@@ -532,9 +563,16 @@ export async function createReadTools(
         }
 
         try {
-          const bytes = await readFile(filePath);
-          if (bytes.includes(0)) return { ok: false, output: "File appears to be binary and cannot be read as text." };
-          const content = bytes.toString("utf8");
+          const notebook = extname(filePath).toLowerCase() === ".ipynb";
+          const document = isDocument(filePath);
+          const size = notebook ? 8 * 1024 * 1024 : document ? MAX_DOCUMENT_BYTES : undefined;
+          if (size && (await stat(filePath)).size > size) {
+            return { ok: false, output: notebook ? "Notebook exceeds the 8 MiB extraction limit." : "Document exceeds the 12 MiB input limit." };
+          }
+          const bytes = await readFile(filePath, { signal: executionOptions?.signal });
+          if (!notebook && !document && bytes.includes(0)) return { ok: false, output: "File appears to be binary and cannot be read as text." };
+          const content = notebook ? extractNotebookSource(bytes)
+            : document ? await extractDocument(filePath, bytes, executionOptions?.signal) : bytes.toString("utf8");
           const rawStartLine = isToolInput(input) ? input.startLine : undefined;
           const rawEndLine = isToolInput(input) ? input.endLine : undefined;
           const startLine = typeof rawStartLine === "number" ? rawStartLine : undefined;
@@ -736,11 +774,12 @@ export async function createCodingTools(
     realpath(workingDirectory),
     createReadTools(workingDirectory, { maxToolOutputBytes: options.maxToolOutputBytes }),
   ]);
-  const shellOptions: Required<CodingToolOptions> = {
+  const shellOptions: Required<Pick<CodingToolOptions, "shellTimeoutMilliseconds" | "maxShellOutputBytes" | "maxToolOutputBytes">> = {
     shellTimeoutMilliseconds: options.shellTimeoutMilliseconds ?? DEFAULT_SHELL_TIMEOUT_MILLISECONDS,
     maxShellOutputBytes: options.maxShellOutputBytes ?? DEFAULT_MAX_SHELL_OUTPUT_BYTES,
     maxToolOutputBytes: options.maxToolOutputBytes ?? DEFAULT_MAX_TOOL_OUTPUT_BYTES,
   };
+  const executionBackend = options.executionBackend ?? localExecutionBackend;
 
   const tools: AgentTool[] = [
     ...readTools,
@@ -888,10 +927,27 @@ export async function createCodingTools(
           return command;
         }
 
-        return runShellCommand(command, workspace, shellOptions, executionOptions?.signal, executionOptions?.onTimeout);
+        if (executionOptions?.signal?.aborted) return { ok: false, output: "Command cancelled." };
+        const result = await executionBackend.execute({
+          command, workingDirectory: workspace,
+          timeoutMilliseconds: shellOptions.shellTimeoutMilliseconds,
+          maxOutputBytes: shellOptions.maxShellOutputBytes,
+          signal: executionOptions?.signal,
+          onTimeout: executionOptions?.onTimeout,
+        });
+        if (executionOptions?.signal?.aborted) return { ok: false, output: "Command cancelled." };
+        // A host-supplied backend may return more than its requested output cap.
+        return boundOutput(result, shellOptions.maxShellOutputBytes + 80);
       },
     },
   ];
+  tools.push(createAttachmentTool(workspace));
+  if (options.imageGenerator) tools.push(createImageGenerationTool(workspace, options.imageGenerator));
+  if (options.hostEgress) tools.push(createHostEgressTool(options.hostEgress));
+  if (options.webResearch) tools.push(...createWebResearchTools(options.webResearch));
+  if (options.specializedSearch) tools.push(...createSpecializedSearchTools(options.specializedSearch));
+  if (options.computerUse) tools.push(...createComputerUseTools(options.computerUse));
+  if (options.browser) tools.push(...createConfiguredBrowserTools(options.browser));
   for (const tool of tools) if (["write_file", "edit_file", "apply_patch"].includes(tool.name)) checkpointFileTools.add(tool);
   return tools;
 }

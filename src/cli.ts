@@ -1,10 +1,18 @@
 #!/usr/bin/env node
 import { createSessionHistoryRecorder, createSessionSearchTools } from "./session-search.js";
+import { createPluginManagementService, mergeProfilePluginTools } from "./plugin-management.js";
+import { PluginManagementContractError } from "./plugin-management-contracts.js";
+import { parsePluginsCommand, runPluginsCommand } from "./cli/plugins-command.js";
+import { runSessionSnapshotCommand, SNAPSHOT_RETENTION_NOTICE, SNAPSHOT_USAGE } from "./cli/session-snapshot-command.js";
 import { fileURLToPath } from "node:url";
+import { launchDefaultDesktop, selectLaunchMode } from "./cli/desktop-launch.js";
 import { createInterface } from "node:readline/promises";
 import { realpath, stat } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { realpathSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { DEFAULT_CONTEXT_BUDGET_CHARS } from "./context-budget.js";
+import { collectResponseUsage, createProfileUsage, measuredRun, type UsageRun } from "./profile-usage.js";
 import { dirname, join } from "node:path";
 
 import {
@@ -12,6 +20,7 @@ import {
   runAgent,
   type AgentEvent,
   type AgentModel,
+  type AgentRunResult,
   type ToolAuthorizationDecision,
   type ToolAuthorizationRequest,
 } from "./agent.js";
@@ -26,6 +35,10 @@ import { createApiKeyAuth, isApiKeyProvider, type ApiKeyAuth } from "./provider/
 import { createBuiltInProviderRegistry } from "./provider/builtins.js";
 import { DEFAULT_PROVIDER_IDS, type ProviderRegistry } from "./provider/registry.js";
 import { createCodingTools, type AgentTool } from "./tools.js";
+import { createOpenAIImageGenerator } from "./provider/openai-image-generation.js";
+import { runVoiceCommand } from "./cli/voice-commands.js";
+import type { VoiceAudio, VoiceMicrophone, VoiceService } from "./voice.js";
+import { disposeConfiguredBrowserTools } from "./configured-browser-tools.js";
 import { discoverProjectContext } from "./project-context.js";
 import { createSubagentTool } from "./subagents.js";
 import { createParallelSubagentTool } from "./parallel-subagents.js";
@@ -39,8 +52,14 @@ import {
 import { McpClientManager } from "./mcp-client.js";
 import { RuntimeDiagnosticsService, formatRuntimeDiagnostics, type RuntimeDiagnosticsRun } from "./diagnostics.js";
 import { createTerminalRenderer, type TerminalRenderer } from "./terminal/renderer.js";
-import { loadDragonsConfig, parseDragonsConfig, saveDragonsConfig, type DragonsConfig } from "./config.js";
+import { loadDragonsConfig, parseDragonsConfig, updateDragonsConfig, type DragonsConfig } from "./config.js";
+import { createConfiguredExecutionBackend } from "./execution-backend-factory.js";
+import type { HostEgressOptions } from "./host-egress.js";
+import type { WebResearchOptions } from "./web-research.js";
+import type { SpecializedSearchOptions } from "./specialized-search.js";
+import type { ComputerUseOptions } from "./computer-use.js";
 import { createDragonsRuntime } from "./runtime.js";
+import { browserReadConversationPrefix } from "./session-conversation-recovery.js";
 import { createRuntimeSessionLoop } from "./session-loop-runtime.js";
 import { createPersistentGoalService } from "./persistent-goal-service.js";
 import { goalWorkspaceDirectory, inspectPersistentGoalLock, recoverAbandonedPersistentGoalLock } from "./persistent-goal-store.js";
@@ -91,10 +110,16 @@ import { formatMemorySuggestion, handleInteractiveMemoryCommand, memoryContextFo
 import { handleInteractivePlanCommand, runPlanCommand } from "./cli/plan-commands.js";
 import { runCronCommand } from "./cli/cron-commands.js";
 import { handleInteractiveSkillsCommand, runSkillsCommand, writeActiveSkillNotices } from "./cli/skills-commands.js";
+import { runSkillsHubCommand } from "./cli/skills-hub-command.js";
+import { AUTHORING_USAGE, runSkillAuthoringCommand } from "./cli/skill-authoring-command.js";
+import { createTerminalLearning, LEARNING_HELP, parseLearningCommand, runLearningCommand, type TerminalLearning } from "./cli/skills-learning-command.js";
+import { SkillLearningContractError } from "./skill-learning-contracts.js";
+import type { PreparedLearningSession } from "./skill-learning-commit.js";
 import { SessionCheckpoints, checkpointCommand, isCheckpointCommand } from "./checkpoint.js";
 import { formatSlashHelp, SLASH_COMMANDS } from "./slash-commands.js";
 import { slashChoices } from "./slash-choices.js";
 import { createLineInput, type LineInput } from "./cli/line-input.js";
+import { modelSelectionConfig, pickModel } from "./cli/model-picker.js";
 import { createIsolatedWorktree, selectIsolatedWorktree } from "./worktree.js";
 import { createDragonsProfileStore, type DragonsProfileStore } from "./profiles.js";
 
@@ -129,6 +154,26 @@ export type CliDependencies = {
   secretOutput?: SecretTerminalOutput;
   chatgptAuth?: Pick<ChatGPTAuthService, "login" | "status" | "logout"> & Partial<Pick<ChatGPTAuthService, "credentials">>;
   tools?: AgentTool[];
+  /** Trusted test/host override for explicit foreground voice commands only. */
+  voiceService?: VoiceService;
+  /** Trusted host-owned voice I/O adapters, never read from config or agent requests. */
+  voiceHost?: {
+    microphone: VoiceMicrophone;
+    requestConsent: (signal?: AbortSignal) => boolean | Promise<boolean>;
+    play: (audio: VoiceAudio, signal: AbortSignal) => Promise<void>;
+  };
+  /** Scoped cancellation and final answer hook for a trusted foreground voice turn. */
+  runSignal?: AbortSignal;
+  onFinalResponse?: (text: string) => void;
+  /** Foreground voice transcripts are literal text, never inline file/URL directives. */
+  disableInlineContextReferences?: boolean;
+  /** Programmatic trusted-host service bindings; never read from config or model input. */
+  hostEgress?: HostEgressOptions;
+  /** Trusted host opt-in only. Remote query disclosure and URL fetching require explicit flags. */
+  webResearch?: WebResearchOptions;
+  specializedSearch?: SpecializedSearchOptions;
+  /** Trusted host supplies the desktop driver and a fresh per-action consent surface. */
+  computerUse?: ComputerUseOptions;
   input?: NodeJS.ReadableStream;
   /** TUI-only writable terminal injection; existing plain write callbacks remain unchanged. */
   tuiOutput?: TuiOutput;
@@ -165,6 +210,15 @@ export type CliDependencies = {
 type AnswerSource = {
   next: (signal?: AbortSignal) => Promise<IteratorResult<string>>;
 };
+
+/** Only explicit foreground CLI compositions call this; children keep base tools. */
+async function runWithProfilePlugins<T>(dependencies: CliDependencies, tools: AgentTool[], signal: AbortSignal,
+  run: (tools: AgentTool[], signal: AbortSignal) => Promise<T>): Promise<T> {
+  if (!dependencies.configPath) return run(mergeProfilePluginTools(tools, []), signal);
+  const service = createPluginManagementService(dirname(dependencies.configPath));
+  try { return await service.run((plugins, runSignal) => run(mergeProfilePluginTools(tools, plugins), runSignal), signal); }
+  finally { await service.close(); }
+}
 
 /** Own the underlying read across sequential composer/approval consumers. Cancelling
  * a consumer cannot cancel readline.next(): retain that read for the next owner.
@@ -245,7 +299,7 @@ function renderEvent(
       arguments: event.arguments,
     });
   }
-  if (event.type === "tool_completed") renderer.renderToolCompleted(event.name, event.result.ok, event.result.changedPaths, event.result.rollbackCoverage, event.result.lspDiagnostics);
+  if (event.type === "tool_completed") renderer.renderToolCompleted(event.name, event.result.ok, event.result.changedPaths, event.result.rollbackCoverage, event.result.lspDiagnostics, event.result.artifact);
   if (event.type === "agent_cancelled") renderer.renderCancelled();
   if (event.type === "agent_completed") renderer.finishRun();
 }
@@ -379,7 +433,7 @@ async function runAuthCommand(command: AuthCommand, dependencies: CliDependencie
     write(`ChatGPT Subscription (Experimental): not signed in${status.storage ? `\nCredential storage: ${status.storage}` : ""}\nRun dragons auth login --provider chatgpt.\n`);
     return;
   }
-  write(`ChatGPT Subscription (Experimental): signed in${status.expiresAt ? ` (expires ${status.expiresAt})` : ""}${status.storage ? `\nCredential storage: ${status.storage}` : ""}\n`);
+  write(`ChatGPT Subscription (Experimental): stored sign-in found${status.expiresAt ? ` (expires ${status.expiresAt})` : ""}. Provider access has not been checked.${status.storage ? `\nCredential storage: ${status.storage}` : ""}\n`);
 }
 
 function providerLabel(providers: ProviderRegistry, provider: ProviderName): string {
@@ -388,6 +442,12 @@ function providerLabel(providers: ProviderRegistry, provider: ProviderName): str
 
 function selectedModel(providers: ProviderRegistry, provider: ProviderName, model: string | undefined): string {
   return model ?? providers.get(provider).defaultModel;
+}
+
+// Only a real session store bound to the selected profile contributes profile evidence.
+function profileUsageFor(deps: CliDependencies) {
+  if (deps.sessionStore || !deps.configPath || deps.sessionDirectory !== join(dirname(deps.configPath), "sessions")) return;
+  return createProfileUsage(dirname(deps.configPath));
 }
 
 function sessionStoreFor(dependencies: CliDependencies, providers: ProviderRegistry): SessionStore {
@@ -517,7 +577,22 @@ async function runInteractiveConversation(
   let lines: LineInput;
   const answers = createAnswerSource(() => lines.next());
   let activeController: AbortController | undefined;
+  const profileUsage = profileUsageFor(dependencies);
   let session = initialSession;
+  let learning: TerminalLearning | undefined;
+  let learningSession: string | undefined;
+  const attachSession = (next: typeof session) => {
+    learning?.invalidateReviewPins();
+    session = next;
+  };
+  const bindLearning = async () => {
+    if (learningSession !== session.id) {
+      await learning?.close();
+      learning = dependencies.configPath ? createTerminalLearning(dependencies.configPath, skillsDirectory, workingDirectory) : undefined;
+      learningSession = session.id;
+    }
+    return learning;
+  };
   let sessionLoop: SessionLoop | undefined;
   let loopRuntime: DragonsRuntime | undefined;
   let goalRuntime: DragonsRuntime | undefined;
@@ -549,7 +624,7 @@ async function runInteractiveConversation(
       const adopt = (current: DragonsSession): DragonsSession => {
         if (activeController?.signal.aborted) throw new Error("Fallback identity adoption cancelled.");
         if (current.workingDirectory !== workingDirectory || current.provider !== activeProvider
-          || current.model !== activeModelName || current.continuation !== undefined) {
+          || current.model !== activeModelName || current.continuation !== undefined || current.browserReadRecovery) {
           throw new Error("Fallback identity adoption requires an unchanged fresh session.");
         }
         return { ...current, provider: target.provider, model: target.model, continuation: undefined, updatedAt: new Date().toISOString() };
@@ -595,6 +670,7 @@ async function runInteractiveConversation(
     plan: { version: 1 as const, tasks: await createSessionPlanStore(sessionStore, session.id).list() },
   });
   const cancel = (): void => {
+    if (lines.cancelSelection()) return;
     if (activeController) activeController.abort();
     else lines.close();
   };
@@ -606,6 +682,7 @@ async function runInteractiveConversation(
     columns: dependencies.terminal?.columns ?? process.stdout.columns,
     resizeSource: dependencies.terminal?.resizeSource ?? (dependencies.terminal?.columns === undefined ? process.stdout : undefined),
     interrupt: cancel,
+    menuCommands: ["/model", "/provider"],
     choices: (line) => slashChoices(line, SLASH_COMMANDS.map(({ name }) => name),
       providers.ids().map((id) => providers.get(id)), activeProvider, activeModelName)
       .filter(({ value }) => !value.startsWith("/auth status "))
@@ -619,6 +696,7 @@ async function runInteractiveConversation(
     workingDirectory,
   });
   write(`${resumed ? "Resumed session" : "Session"}: ${session.id}\n`);
+  if (session.snapshotHistory) write(SNAPSHOT_RETENTION_NOTICE);
   await writeActiveSkillNotices(skillsDirectory, activeSkillReferences, write, workingDirectory);
   lines = openInput();
   process.on("SIGINT", cancel);
@@ -661,7 +739,7 @@ async function runInteractiveConversation(
           await stopSessionLoop();
           if (await realpath(workingDirectory) !== workingDirectory)
             throw new Error("Loop requires a canonical session workspace; start a new session from this directory.");
-          loopRuntime ??= await createDragonsRuntime({ workingDirectory, providerRegistry: providers, sessionStore,
+          loopRuntime ??= await createDragonsRuntime({ workingDirectory, providerRegistry: providers, sessionStore, profileUsage,
             tools: [], memoryStore, skillsDirectory, maxTurns: dependencies.config?.maxTurns,
             contextBudgetChars: dependencies.config?.contextBudgetChars });
           const values = fields.map(Number);
@@ -731,7 +809,13 @@ async function runInteractiveConversation(
           const replacementTools = await createCodingTools(target, {
             maxToolOutputBytes: dependencies.config?.maxToolOutputBytes,
             shellTimeoutMilliseconds: dependencies.config?.shellTimeoutMilliseconds,
-          });
+            executionBackend: await createConfiguredExecutionBackend(dependencies.config?.execution, target),
+            hostEgress: dependencies.hostEgress,
+            webResearch: dependencies.webResearch,
+            specializedSearch: dependencies.specializedSearch,
+            computerUse: dependencies.computerUse,
+            browser: dependencies.config?.browser,
+            });
           const replacementCheckpoints = new SessionCheckpoints(target);
           const next = await sessionStore.create({ workingDirectory: target, provider: activeProvider, model: activeModelName });
           // Rebind all workspace resources between turns; never switch during runAgent.
@@ -741,8 +825,9 @@ async function runInteractiveConversation(
           goalService = undefined;
           await goalRuntime?.dispose();
           goalRuntime = undefined;
+          await disposeConfiguredBrowserTools(tools);
           workingDirectory = target;
-          session = next;
+          attachSession(next);
           tools.splice(0, tools.length, ...replacementTools, ...planTools);
           operations.clear();
           for (const tool of tools) operations.set(tool.name, tool.operation);
@@ -1038,7 +1123,7 @@ async function runInteractiveConversation(
           if (!dependencies.configPath) throw new Error("Goal commands require a local profile.");
           if (await realpath(workingDirectory) !== workingDirectory)
             throw new Error("Goal commands require a canonical session workspace; start a new session from this directory.");
-          goalRuntime ??= await createDragonsRuntime({ workingDirectory, providerRegistry: providers, sessionStore,
+          goalRuntime ??= await createDragonsRuntime({ workingDirectory, providerRegistry: providers, sessionStore, profileUsage,
             tools: [], memoryStore, skillsDirectory, maxTurns: dependencies.config?.maxTurns,
             contextBudgetChars: dependencies.config?.contextBudgetChars });
           goalService ??= createPersistentGoalService(goalRuntime, join(dirname(dependencies.configPath), "goals"), workingDirectory);
@@ -1158,21 +1243,22 @@ async function runInteractiveConversation(
       if (task === "/new") {
         backgroundTasks.cancelForSession(session.id);
         await memoryStore.clearSuggestions();
-        session = await sessionStore.create({ workingDirectory, provider: activeProvider, model: activeModelName });
+        attachSession(await sessionStore.create({ workingDirectory, provider: activeProvider, model: activeModelName }));
         activeSkillReferences = [];
         conversationResponseId = undefined;
         continuationState = undefined;
         sessionApprovals.clear();
         checkpoints.clear();
         write(`Session: ${session.id}\n`);
+        write("New session starts without imported snapshot context.\n");
         continue;
       }
       if (task === "/clear") {
         const clearedAt = new Date().toISOString();
         const clearedSession = sessionStore.mutate
-          ? await sessionStore.mutate(session.id, (current) => ({ ...current, updatedAt: clearedAt, messages: [], toolHistory: [], continuation: undefined }))
+          ? await sessionStore.mutate(session.id, (current) => ({ ...current, updatedAt: clearedAt, messages: [], toolHistory: [], continuation: undefined, browserReadRecovery: undefined }))
           : await (async () => {
-            const next = { ...session, updatedAt: clearedAt, messages: [], toolHistory: [], continuation: undefined };
+            const next = { ...session, updatedAt: clearedAt, messages: [], toolHistory: [], continuation: undefined, browserReadRecovery: undefined };
             await sessionStore.save(next);
             return next;
           })();
@@ -1181,6 +1267,7 @@ async function runInteractiveConversation(
         conversationResponseId = undefined;
         continuationState = undefined;
         write("Current conversation cleared.\n");
+        if (session.snapshotHistory) write(SNAPSHOT_RETENTION_NOTICE);
         continue;
       }
       if (task.startsWith("/resume ")) {
@@ -1192,7 +1279,8 @@ async function runInteractiveConversation(
           continue;
         }
         backgroundTasks.cancelForSession(session.id);
-        session = saved;
+        attachSession(saved);
+        if (session.snapshotHistory) write(SNAPSHOT_RETENTION_NOTICE);
         conversationResponseId = saved.continuation?.responseId;
         continuationState = saved.continuation?.providerState;
         activeSkillReferences = saved.skills ?? [];
@@ -1311,6 +1399,38 @@ async function runInteractiveConversation(
       }
       if (await handleInteractivePlanCommand({ task, sessionId: session.id, sessionStore, write })) continue;
       if (await handleInteractiveMemoryCommand({ task, store: memoryStore, workingDirectory, write })) continue;
+      if (task === "/plugins" || task.startsWith("/plugins ")) {
+        activeController = new AbortController();
+        try {
+          if (!dependencies.configPath) throw new PluginManagementContractError("UNAVAILABLE");
+          await runPluginsCommand({ command: parsePluginsCommand(task.split(/\s+/).slice(1)), profileDirectory: dirname(dependencies.configPath), write,
+            signal: activeController.signal, interactive: lines.interactive,
+            confirm: async () => { lines.approval(); const answer = await answers.next(activeController?.signal); return !answer.done && answer.value === "yes"; },
+            beforeCommit: async () => {
+              const current = await sessionStore.load(session.id);
+              if (!current || current.workingDirectory !== workingDirectory) throw new PluginManagementContractError("STALE_SESSION");
+            } });
+        } catch (error) { write(`Plugin action failed (${error instanceof PluginManagementContractError ? error.code : "UNAVAILABLE"}).\n`); }
+        finally { activeController = undefined; }
+        continue;
+      }
+      if (/^\/skills\s+learning(?:\s|$)/.test(task)) {
+        activeController = new AbortController();
+        try {
+          const service = await bindLearning();
+          if (!service) throw new SkillLearningContractError("UNAVAILABLE");
+          const id = session.id;
+          await runLearningCommand({ service, command: parseLearningCommand(task.split(/\s+/).slice(2)), directory: skillsDirectory,
+            workspace: workingDirectory, sessionId: id, interactive: lines.interactive, signal: activeController.signal, write,
+            confirm: async () => { lines.approval(); const answer = await answers.next(activeController?.signal); return !answer.done && answer.value === "yes"; },
+            guard: async () => {
+              if ((await sessionStore.load(id))?.workingDirectory !== workingDirectory || (profileName && await dependencies.profileStore?.active() !== profileName)) throw new SkillLearningContractError("STALE_SESSION");
+            } });
+        } catch (error) { write(`Learning action failed (${error instanceof SkillLearningContractError ? error.code : "UNAVAILABLE"}).\n`); }
+        finally { activeController = undefined; }
+        continue;
+      }
+      if (task === "/skills hub" || task.startsWith("/skills hub ")) activeController = new AbortController();
       const skillsCommand = await handleInteractiveSkillsCommand({
         task,
         directory: skillsDirectory,
@@ -1319,6 +1439,9 @@ async function runInteractiveConversation(
         session,
         sessionStore,
         write,
+        signal: activeController?.signal,
+        interactive: dependencies.terminal?.inputIsTTY ?? Boolean((input as { isTTY?: boolean }).isTTY),
+        confirm: async () => { lines.approval(); const answer = await answers.next(activeController?.signal); return !answer.done && answer.value.trim() === "yes"; },
       });
       if (skillsCommand.handled) {
         activeSkillReferences = skillsCommand.activeSkillReferences ?? activeSkillReferences;
@@ -1335,22 +1458,63 @@ async function runInteractiveConversation(
         } catch { write("Unable to set reasoning: unsupported level or profile could not be saved.\n"); }
         continue;
       }
+      if ((task === "/model" || task === "/provider") && lines.interactive) {
+        try {
+          const selection = await pickModel(lines, providers, dependencies.config ?? {}, { provider: activeProvider, model: activeModelName });
+          if (!selection) { write("Model selection cancelled; settings unchanged.\n"); continue; }
+          activeController = new AbortController();
+          // Prepare a fresh session before publishing the selection. A failed save
+          // must not replace the active identity or carry its approvals/continuation.
+          const currentConfig = { ...dependencies.config, ...await loadDragonsConfig(dependencies.configPath, providers.ids()) };
+          let nextConfig = parseDragonsConfig(modelSelectionConfig(currentConfig, selection, providers), providers.ids());
+          activeController.signal.throwIfAborted();
+          await stopSessionLoop();
+          await memoryStore.clearSuggestions();
+          activeController.signal.throwIfAborted();
+          const nextSession = await sessionStore.create({ workingDirectory, provider: selection.provider, model: selection.model });
+          try {
+            activeController.signal.throwIfAborted();
+            // The atomic config write is the commit boundary. Once it begins,
+            // finish adoption even if an interrupt arrives during persistence.
+            nextConfig = (await updateDragonsConfig(dependencies.configPath, providers.ids(), (current) => modelSelectionConfig(current, selection, providers))).config;
+          }
+          catch (error) { await sessionStore.delete(nextSession.id); throw error; }
+          dependencies.config = nextConfig;
+          configureProfileReasoning(providers, nextConfig, dependencies.configPath);
+          backgroundTasks.cancelForSession(session.id);
+          activeProvider = selection.provider;
+          activeModelName = selection.model;
+          activeModelInput = selection.model;
+          activeModel = undefined;
+          attachSession(nextSession);
+          activeSkillReferences = [];
+          conversationResponseId = undefined;
+          continuationState = undefined;
+          sessionApprovals.clear();
+          checkpoints.clear();
+          write(`Model changed. Started new session: ${session.id}\n`);
+        } catch {
+          write(activeController?.signal.aborted ? "Model selection cancelled before commit; settings unchanged.\n" : "Unable to apply model selection. Check profile configuration and session storage.\n");
+        } finally { activeController = undefined; }
+        continue;
+      }
       if (task === "/model") {
-        write(`Model: ${activeModelName}\nUse /model <name> to start a new conversation with that model.\n`);
+        write(`Model: ${activeModelName}\nUse /model <name> to start a new conversation with that model; the picker requires a TTY.\n`);
         continue;
       }
       if (task.startsWith("/model ")) {
         const nextModel = task.slice("/model ".length).trim();
         if (!nextModel) { write("Usage: /model <name>\n"); continue; }
-        const nextConfig: DragonsConfig = { ...(dependencies.config ?? {}), version: 1, models: { ...(dependencies.config?.models ?? {}), [activeProvider]: nextModel } };
-        await saveDragonsConfig(nextConfig, dependencies.configPath, providers.ids());
+        const nextConfig = (await updateDragonsConfig(dependencies.configPath, providers.ids(), (current) => ({
+          ...current, version: 1, models: { ...current.models, [activeProvider]: nextModel },
+        }))).config;
         dependencies.config = nextConfig;
         backgroundTasks.cancelForSession(session.id);
         activeModelName = nextModel;
         activeModelInput = nextModel;
         activeModel = createInteractiveModel(nextModel);
         await memoryStore.clearSuggestions();
-        session = await sessionStore.create({ workingDirectory, provider: activeProvider, model: activeModelName });
+        attachSession(await sessionStore.create({ workingDirectory, provider: activeProvider, model: activeModelName }));
         activeSkillReferences = [];
         conversationResponseId = undefined;
         continuationState = undefined;
@@ -1367,10 +1531,9 @@ async function runInteractiveConversation(
         let nextProvider: ProviderName;
         try { nextProvider = providerFrom(task.slice("/provider ".length).trim(), providers.ids()); }
         catch (error: unknown) { write(`${error instanceof Error ? error.message : "Invalid provider."}\n`); continue; }
-        const configuredModel = dependencies.config?.models?.[nextProvider] ?? dependencies.config?.model;
+        const nextConfig = (await updateDragonsConfig(dependencies.configPath, providers.ids(), (current) => ({ ...current, version: 1, provider: nextProvider }))).config;
+        const configuredModel = nextConfig.models?.[nextProvider] ?? nextConfig.model;
         const nextModel = selectedModel(providers, nextProvider, configuredModel);
-        const nextConfig: DragonsConfig = { ...(dependencies.config ?? {}), version: 1, provider: nextProvider };
-        await saveDragonsConfig(nextConfig, dependencies.configPath, providers.ids());
         dependencies.config = nextConfig;
         backgroundTasks.cancelForSession(session.id);
         activeProvider = nextProvider;
@@ -1378,7 +1541,7 @@ async function runInteractiveConversation(
         activeModelInput = configuredModel;
         activeModel = createInteractiveModel(nextModel);
         await memoryStore.clearSuggestions();
-        session = await sessionStore.create({ workingDirectory, provider: activeProvider, model: activeModelName });
+        attachSession(await sessionStore.create({ workingDirectory, provider: activeProvider, model: activeModelName }));
         activeSkillReferences = [];
         conversationResponseId = undefined;
         continuationState = undefined;
@@ -1419,6 +1582,8 @@ async function runInteractiveConversation(
 
       const controller = new AbortController();
       activeController = controller;
+      let measurement: UsageRun | undefined;
+      let prepared: PreparedLearningSession | undefined;
       let releaseExecution: (() => Promise<void>) | undefined;
       try {
         releaseExecution = await sessionStore.acquireExecution?.(session.id);
@@ -1489,11 +1654,19 @@ async function runInteractiveConversation(
         activeModel ??= createInteractiveModel(activeModelInput);
         const runDiagnostics = diagnostics.start({ sessionId: session.id, provider: activeProvider, model: activeModelName });
         activeRunDiagnostics = runDiagnostics;
-        const result = await runAgent({
+        const usage = profileUsage ? collectResponseUsage() : undefined;
+        const project = session.desktop?.organization?.project;
+        const execute = (signal: AbortSignal) => runWithProfilePlugins(dependencies, runTools, signal, async (composedTools, runSignal) => {
+          for (const tool of composedTools) operations.set(tool.name, tool.operation);
+          return runAgent({
+          onResponseUsage: usage?.observe,
           task,
           inlineContextReferences: true,
-          model: activeModel,
-          tools: runTools,
+          snapshotHistory: session.snapshotHistory,
+          conversationPrefix: session.provider === activeProvider && session.model === activeModelName
+            ? browserReadConversationPrefix(session, dependencies.config?.contextBudgetChars) : undefined,
+          model: activeModel!,
+          tools: composedTools,
           lsp: dependencies.config?.lsp,
           workingDirectory,
           projectContext,
@@ -1508,13 +1681,12 @@ async function runInteractiveConversation(
           onEvent: (event) => { historyRecorder.observe(event); renderEvent(event, renderer, operations); },
           maxTurns: dependencies.config?.maxTurns,
           contextBudgetChars: dependencies.config?.contextBudgetChars,
-          signal: controller.signal,
+          signal: runSignal,
           diagnostics: runDiagnostics,
+          });
         });
-        conversationResponseId = result.responseId;
-        continuationState = result.continuationState;
-        const completedAt = new Date().toISOString();
-        const updateSession = (current: DragonsSession): DragonsSession => {
+        const updateSession = (current: DragonsSession, result: AgentRunResult): DragonsSession => {
+          const completedAt = new Date().toISOString();
           const messages = compactSessionMessages([
             ...current.messages,
             { role: "user", content: task, createdAt: completedAt },
@@ -1525,21 +1697,28 @@ async function runInteractiveConversation(
             updatedAt: completedAt,
             messages,
             toolHistory: historyRecorder.merge(current),
+            browserReadRecovery: undefined,
             continuation: {
               responseId: result.responseId,
               ...(result.continuationState === undefined ? {} : { providerState: result.continuationState }),
             },
           };
         };
-        const savedSession = sessionStore.mutate
-          ? await sessionStore.mutate(session.id, updateSession)
-          : await (async () => {
-            const next = updateSession(session);
-            await sessionStore.save(next);
-            return next;
-          })();
+        const service = await bindLearning();
+        let savedSession: DragonsSession | undefined;
+        if (service) {
+          prepared = await service.runSession({ store: sessionStore, sessionId: session.id, signal: controller.signal, run: execute, update: updateSession });
+          savedSession = prepared.saved;
+        } else {
+          const result = await execute(controller.signal);
+          savedSession = sessionStore.mutate ? await sessionStore.mutate(session.id, current => updateSession(current, result))
+            : await (async () => { const next = updateSession(session, result); await sessionStore.save(next); return next; })();
+        }
         if (!savedSession) throw new Error(`Active session was not found: ${session.id}`);
         session = savedSession;
+        conversationResponseId = savedSession.continuation?.responseId;
+        continuationState = savedSession.continuation?.providerState;
+        if (usage) measurement = { ...measuredRun(randomUUID(), savedSession, usage.total(), dependencies.config?.contextBudgetChars ?? DEFAULT_CONTEXT_BUDGET_CHARS), project };
       } catch (error: unknown) {
         if (!(error instanceof AgentRunCancelledError)) {
           const message = error instanceof Error ? error.message : "Unexpected error.";
@@ -1547,10 +1726,17 @@ async function runInteractiveConversation(
         }
       } finally {
         try {
-          activeController = undefined;
-          renderer.finishRun();
+          try { renderer.finishRun(); } finally { await releaseExecution?.(); }
+          // Only the owned foreground run finalizes, after plugin + execution cleanup.
+          if (prepared) await prepared.complete(() => !controller.signal.aborted);
+          if (!controller.signal.aborted && profileUsage && measurement) {
+            try { await profileUsage.recordRun(measurement); } catch { /* Advisory statistics must not interrupt the chat. */ }
+          }
+        } catch (error) {
+          if (!(error instanceof AgentRunCancelledError)) throw error;
         } finally {
-          await releaseExecution?.();
+          activeController = undefined;
+          await prepared?.dispose();
         }
       }
       write("\n");
@@ -1559,10 +1745,11 @@ async function runInteractiveConversation(
     backgroundTasks.cancelForSession(session.id);
     process.removeListener("SIGINT", cancel);
     lines.close();
+    await learning?.close();
     try { await stopSessionLoop(); } finally { await loopRuntime?.dispose(); }
     try { await goalService?.close(); } finally { await goalRuntime?.dispose(); }
     await mcp.closeAll();
-    renderer.dispose();
+    try { await disposeConfiguredBrowserTools(tools); } finally { renderer.dispose(); }
   }
 }
 
@@ -1577,7 +1764,12 @@ export async function main(
     return;
   }
   if (arguments_.length === 1 && (arguments_[0] === "--help" || arguments_[0] === "-h")) {
-    write(`Usage: dragons [--provider ${configuredProviderIds.join("|")}] [--model <model>] [task]\n\nRun without a task for interactive mode. Use --tui for the full-screen runtime client; --tui --resume <id> continues a saved session. Commands: auth, profile, config, session, skills, memory, plan, cron, mcp.\n`);
+    write(`Snapshots: ${SNAPSHOT_USAGE} TTY forks display a fresh preview then require exact yes. No automatic run or attachment.\n${SNAPSHOT_RETENTION_NOTICE}\n`);
+    write(`Learning: dragons ${LEARNING_HELP}\n`);
+    write(`Manual skill authoring (workspace-relative regular draft file; preview by default; never reads stdin):\n${AUTHORING_USAGE}\nSave does not activate. Select separately with dragons skills activate <id> [project] --session <id>.\n\n`);
+    write("Plugins: dragons plugins list; dragons plugins show|install|update|remove|enable|disable bundled <id> <version> [--scope profile]. TTY mutations inspect then require exact yes. Non-TTY mutations require --yes --sha256 <digest> --expected-installed '<pin JSON|null>' --expected-enabled '<pin JSON|null>' --expected-enablement-revision <UUID|null>. Installation does not enable execution.\n\n");
+    write("Skills Hub: dragons skills hub list; dragons skills hub show|install|update|remove bundled <id> <version> [--scope user]. Mutations preview and confirm on a TTY; otherwise supply --yes --sha256 <target-sha256>. Update also needs --expected-version <installed-version> --expected-sha256 <installed-sha256>. Install does not activate.\n\n");
+    write(`Usage: dragons [--provider ${configuredProviderIds.join("|")}] [--model <model>] [task]\n\nOn macOS, bare dragons in a TTY opens Desktop. Use dragons --desktop explicitly, or dragons --terminal for terminal mode. Arguments and non-TTY input remain CLI. Run dragons chat for interactive terminal mode. Use dragons model for provider/model/reasoning selection. Use --tui for the full-screen runtime client; --tui --resume <id> continues a saved session. Commands: chat, model, auth, profile, config, session, sessions, skills, memory, plan, cron, mcp, voice.\n`);
     return;
   }
   const initialCommand = parseCliCommand(arguments_, configuredProviderIds);
@@ -1639,6 +1831,10 @@ export async function main(
       profileStore: profiles,
     };
   }
+  if (initialCommand.kind === "skill-authoring") {
+    return runSkillAuthoringCommand({ command: initialCommand, directory: skillsDirectoryFor(dependencies),
+      workspace: dependencies.workingDirectory ?? process.cwd(), write, signal: dependencies.runSignal });
+  }
   let config = dependencies.config ? parseDragonsConfig(dependencies.config, configuredProviderIds) : {};
   if (!dependencies.config) {
     try { config = await loadDragonsConfig(dependencies.configPath, configuredProviderIds); }
@@ -1649,6 +1845,53 @@ export async function main(
   const providers = providerRegistryFor(dependencies, config.localEndpoint, !profiles, config.apiKeySlots);
   configureProfileReasoning(providers, config, dependencies.configPath);
   let parsedCommand = initialCommand;
+  if (parsedCommand.kind === "model") {
+    const input = dependencies.input ?? process.stdin;
+    const terminal = (dependencies.terminal?.inputIsTTY ?? Boolean((input as { isTTY?: boolean }).isTTY)) &&
+      (dependencies.terminal?.outputIsTTY ?? Boolean(process.stdout.isTTY));
+    if (!terminal) throw new Error("Model picker requires a TTY. Use dragons config set-provider <id> and config set-model <provider> <model>.");
+    const lines = createLineInput({ input, terminal, write, choices: () => [],
+      columns: dependencies.terminal?.columns ?? process.stdout.columns,
+      resizeSource: dependencies.terminal?.resizeSource ?? process.stdout,
+      interrupt: () => { lines.cancelSelection(); },
+    });
+    const cancel = (): void => { lines.cancelSelection(); };
+    process.on("SIGINT", cancel);
+    try {
+      if (!lines.interactive) throw new Error("Model picker requires an interactive keyboard.");
+      const provider = config.provider ?? providers.ids()[0]!;
+      const model = config.models?.[provider] ?? config.model ?? providers.get(provider).defaultModel;
+      const selection = await pickModel(lines, providers, config, { provider, model });
+      if (!selection) { write("Model selection cancelled; settings unchanged.\n"); return; }
+      await updateDragonsConfig(dependencies.configPath, providers.ids(), (current) => modelSelectionConfig(current, selection, providers));
+      write(`Saved model: ${selection.provider}/${selection.model}. Run dragons to start chatting.\n`);
+    } finally { lines.close(); process.removeListener("SIGINT", cancel); }
+    return;
+  }
+  if (parsedCommand.kind === "voice") {
+    const controller = new AbortController();
+    const previousTurns: string[] = [];
+    const cancel = (): void => controller.abort();
+    process.once("SIGINT", cancel);
+    try {
+      await runVoiceCommand({ command: parsedCommand, workspace: dependencies.workingDirectory ?? process.cwd(),
+        write, service: dependencies.voiceService, apiKey: process.env.OPENAI_API_KEY,
+        input: dependencies.input, signal: controller.signal,
+        microphone: dependencies.voiceHost?.microphone, requestConsent: dependencies.voiceHost?.requestConsent,
+        play: dependencies.voiceHost?.play,
+        respond: async (transcript, signal) => {
+          let reply: string | undefined;
+          const history = previousTurns.length ? `Previous spoken turns:\n${previousTurns.join("\n")}\n` : "";
+          await main([`${history}Spoken request: ${transcript}`], { ...dependencies, runSignal: signal,
+            disableInlineContextReferences: true, onFinalResponse: (text) => { reply = text; } });
+          if (!reply) throw new Error("The agent did not produce a spoken response.");
+          previousTurns.push(`User: ${transcript}\nAgent: ${reply}`);
+          return reply;
+        },
+      });
+    } finally { process.removeListener("SIGINT", cancel); }
+    return;
+  }
   if (parsedCommand.kind === "run") {
     const providerExplicit = arguments_.includes("--provider");
     const modelExplicit = arguments_.includes("--model");
@@ -1667,6 +1910,8 @@ export async function main(
     const provider = parsedCommand.provider ?? config.provider ?? providers.ids()[0]!;
     const model = parsedCommand.model ?? config.models?.[provider] ?? config.model;
     const workingDirectory = dependencies.workingDirectory ?? process.cwd();
+    let plugins: ReturnType<typeof createPluginManagementService> | undefined;
+    let learning: TerminalLearning | undefined;
     try {
       if (process.env.DRAGONS_RUNTIME_URL) {
         const remote = await connectRemoteRuntime({ url: process.env.DRAGONS_RUNTIME_URL, token: process.env.DRAGONS_REMOTE_TOKEN ?? "" });
@@ -1674,13 +1919,25 @@ export async function main(
         await runTui(remote, { input, output, ...(parsedCommand.resume ? { resume: parsedCommand.resume } : { provider: parsedCommand.provider, model: parsedCommand.model }) });
         return;
       }
+      if (!dependencies.configPath) throw new PluginManagementContractError("UNAVAILABLE");
+      plugins = createPluginManagementService(dirname(dependencies.configPath));
+      const workspace = await realpath(workingDirectory);
+      learning = createTerminalLearning(dependencies.configPath, skillsDirectoryFor(dependencies), workspace);
+      const localLearning = learning;
       const runtime = await createDragonsRuntime({
+        profilePlugins: plugins, profileUsage: profileUsageFor(dependencies), skillLearning: localLearning,
         workingDirectory,
         providerRegistry: providers,
         sessionStore: sessionStoreFor(dependencies, providers),
         tools: dependencies.tools ?? await createCodingTools(workingDirectory, {
           maxToolOutputBytes: config.maxToolOutputBytes,
           shellTimeoutMilliseconds: config.shellTimeoutMilliseconds,
+          executionBackend: await createConfiguredExecutionBackend(config.execution, workingDirectory),
+          hostEgress: dependencies.hostEgress,
+          webResearch: dependencies.webResearch,
+          specializedSearch: dependencies.specializedSearch,
+          computerUse: dependencies.computerUse,
+          browser: config.browser,
         }),
         mcpManager: dependencies.mcpManager ?? new McpClientManager(config.mcpServers ?? []),
         lsp: config.lsp,
@@ -1692,12 +1949,65 @@ export async function main(
         maxTurns: config.maxTurns,
         contextBudgetChars: config.contextBudgetChars,
       });
-      await runTui(runtime, { input, output,
+      // Only this local foreground facade opts in, never the remote TUI branch above.
+      await runTui({ ...runtime,
+        createSession: async input => { const session = await runtime.createSession(input); localLearning.invalidateReviewPins(); return session; },
+        resumeSession: async id => { const session = await runtime.resumeSession(id); localLearning.invalidateReviewPins(); return session; },
+        sendUserInput: input => runtime.sendUserInput({ ...input, profilePlugins: true, skillLearning: true }),
+      }, { input, output,
         localCommands: createTuiLocalCommands({
+          plugins: async (task, sessionId, signal, presentation) => {
+            const guard = async (): Promise<void> => {
+              signal.throwIfAborted();
+              const current = await sessionStoreFor(dependencies, providers).load(sessionId);
+              if (!current || current.workingDirectory !== await realpath(workingDirectory)) throw new PluginManagementContractError("STALE_SESSION");
+              if ((await runtime.status({ sessionId })).activeRunId) throw new PluginManagementContractError("BUSY");
+              signal.throwIfAborted();
+            };
+            try {
+              await guard();
+              await runPluginsCommand({ command: parsePluginsCommand(task.split(/\s+/).slice(1)), profileDirectory: dirname(dependencies.configPath!), service: plugins,
+                signal, interactive: true, confirm: presentation.confirm, beforeCommit: guard,
+                write: (text) => { for (let offset = 0; offset < text.length; offset += 12_000) presentation.notice(text.slice(offset, offset + 12_000)); } });
+            } catch (error) { presentation.notice(`Plugin action failed (${error instanceof PluginManagementContractError ? error.code : "UNAVAILABLE"}).`); }
+          },
           apiKeyAuth: dependencies.apiKeyAuth,
           reasoning: providers.reasoning.bind(providers),
           auth: dependencies.chatgptAuth!, profiles: profiles ?? createDragonsProfileStore({ configPath: dependencies.configPath }),
           sessions: sessionStoreFor(dependencies, providers),
+          skills: async (task, sessionId, signal, presentation) => {
+            const sessionStore = sessionStoreFor(dependencies, providers);
+            if (/^\/skills\s+learning(?:\s|$)/.test(task)) {
+              try {
+                await runLearningCommand({ service: localLearning, command: parseLearningCommand(task.split(/\s+/).slice(2)),
+                  directory: skillsDirectoryFor(dependencies), workspace, sessionId, signal, interactive: true, confirm: presentation.confirm,
+                  write: text => { for (let offset = 0; offset < text.length; offset += 12_000) presentation.notice(text.slice(offset, offset + 12_000)); },
+                  guard: async () => {
+                    if ((await sessionStore.load(sessionId))?.workingDirectory !== workspace || (profiles && await profiles.active() !== cronProfileName)) throw new SkillLearningContractError("STALE_SESSION");
+                    if ((await runtime.status({ sessionId })).activeRunId) throw new SkillLearningContractError("BUSY");
+                  } });
+                return "";
+              } catch (error) { return `Learning action failed (${error instanceof SkillLearningContractError ? error.code : "UNAVAILABLE"}).`; }
+            }
+            const session = await sessionStore.load(sessionId);
+            signal.throwIfAborted();
+            if (!session || session.workingDirectory !== await realpath(workingDirectory)) {
+              throw new Error("Skills require the current workspace session.");
+            }
+            let text = "";
+            const result = await handleInteractiveSkillsCommand({
+              task, directory: skillsDirectoryFor(dependencies), workingDirectory: session.workingDirectory,
+              activeSkillReferences: session.skills ?? [], session, sessionStore, signal,
+              interactive: true, confirm: presentation.confirm,
+              write: (chunk) => {
+                if (task.startsWith("/skills hub")) {
+                  // TUI notices are capped at 16k characters; retain every preview character.
+                  for (let offset = 0; offset < chunk.length; offset += 12_000) presentation.notice(chunk.slice(offset, offset + 12_000));
+                } else text = (text + chunk).slice(0, 16_000);
+              },
+            });
+            return result.handled ? text.trim() : "Usage: /skills [list|show [project] <id>|activate [project] <id>|deactivate [project] <id>]";
+          },
           authNotices: (notice, signal) => { tuiAuthNotice = notice; tuiAuthSignal = signal; },
         }),
         ...(parsedCommand.resume ? { resume: parsedCommand.resume } : { provider, model }),
@@ -1705,7 +2015,7 @@ export async function main(
     } catch {
       // Boot errors can contain host paths/provider credentials. Never print arbitrary exceptions.
       throw new Error("Unable to open TUI. Check provider configuration, session ID/workspace, and terminal availability.");
-    }
+    } finally { try { await learning?.close(); } finally { await plugins?.close(); } }
     return;
   }
   const mcp = dependencies.mcpManager ?? new McpClientManager(config.mcpServers ?? []);
@@ -1736,17 +2046,25 @@ export async function main(
     }
   }
   if (parsedCommand.kind === "config") {
+    if (parsedCommand.action === "get") {
+      const value = parsedCommand.provider ? config.models?.[parsedCommand.provider] : config[parsedCommand.key];
+      write(`${value === undefined ? "(not set)" : value}\n`);
+      return;
+    }
     if (parsedCommand.action === "show") {
       write(`${JSON.stringify(config, null, 2)}\n`);
       return;
     }
-    const next: DragonsConfig = { ...config, version: 1 };
-    if (parsedCommand.action === "set-provider") next.provider = parsedCommand.provider;
-    if (parsedCommand.action === "set-model") next.models = { ...next.models, [parsedCommand.provider]: parsedCommand.model };
-    if (parsedCommand.action === "set-local-endpoint") next.localEndpoint = parsedCommand.endpoint;
-    if (parsedCommand.action === "reset" && parsedCommand.target === "provider") delete next.provider;
-    if (parsedCommand.action === "reset" && parsedCommand.target === "model") { delete next.model; delete next.models; }
-    await saveDragonsConfig(next, dependencies.configPath, providers.ids());
+    const command = parsedCommand;
+    await updateDragonsConfig(dependencies.configPath, providers.ids(), (current) => {
+      const next: DragonsConfig = { ...current, version: 1 };
+      if (command.action === "set-provider") next.provider = command.provider;
+      if (command.action === "set-model") next.models = { ...next.models, [command.provider]: command.model };
+      if (command.action === "set-local-endpoint") next.localEndpoint = command.endpoint;
+      if (command.action === "reset" && command.target === "provider") delete next.provider;
+      if (command.action === "reset" && command.target === "model") { delete next.model; delete next.models; }
+      return next;
+    });
     write("Dragons configuration updated.\n");
     return;
   }
@@ -1780,6 +2098,89 @@ export async function main(
     });
     return;
   }
+  if (parsedCommand.kind === "session-snapshot" || parsedCommand.kind === "skills-learning") {
+    if (!dependencies.configPath) {
+      if (parsedCommand.kind === "skills-learning") throw new SkillLearningContractError("UNAVAILABLE");
+      throw new Error("Snapshot unavailable: no host profile directory.");
+    }
+    const input = dependencies.input ?? process.stdin;
+    const interactive = (dependencies.terminal?.inputIsTTY ?? Boolean((input as { isTTY?: boolean }).isTTY))
+      && (dependencies.terminal?.outputIsTTY ?? Boolean(process.stdout.isTTY));
+    let lines: LineInput | undefined;
+    const controller = new AbortController();
+    const cancel = (): void => { controller.abort(); lines?.close(); };
+    process.once("SIGINT", cancel);
+    dependencies.runSignal?.addEventListener("abort", cancel, { once: true });
+    if (dependencies.runSignal?.aborted) cancel();
+    const confirm = async () => {
+      if (controller.signal.aborted) return false;
+      lines ??= createLineInput({ input, write, terminal: interactive, choices: () => [], interrupt: cancel });
+      lines.approval();
+      const answer = await createAnswerSource(() => lines!.next()).next(controller.signal);
+      return !answer.done && answer.value === "yes";
+    };
+    try {
+      if (parsedCommand.kind === "skills-learning") {
+        const workspace = await realpath(dependencies.workingDirectory ?? process.cwd());
+        const directory = skillsDirectoryFor(dependencies);
+        const service = createTerminalLearning(dependencies.configPath, directory, workspace);
+        try {
+          await runLearningCommand({ service, command: parsedCommand, workspace, directory, interactive, write, signal: controller.signal, confirm,
+            guard: async () => { if (profiles && await profiles.active() !== cronProfileName) throw new SkillLearningContractError("STALE_SESSION"); } });
+        } catch (error) { throw error instanceof SkillLearningContractError ? error : new SkillLearningContractError("UNAVAILABLE"); }
+        finally { await service.close(); }
+        return;
+      }
+      const provider = config.provider ?? providers.ids()[0];
+      if (!provider) throw new Error("Snapshot unavailable: no current provider.");
+      await runSessionSnapshotCommand({ command: parsedCommand, store: sessionStoreFor(dependencies, providers),
+        workspace: await realpath(dependencies.workingDirectory ?? process.cwd()), profileDirectory: dirname(dependencies.configPath),
+        providers, defaultSelection: { provider, model: selectedModel(providers, provider, config.models?.[provider] ?? config.model) },
+        configuredModels: config.models, interactive, write, signal: controller.signal, confirm });
+    } finally {
+      lines?.close(); process.removeListener("SIGINT", cancel);
+      dependencies.runSignal?.removeEventListener("abort", cancel);
+    }
+    return;
+  }
+  if (parsedCommand.kind === "skills-hub") {
+    const input = dependencies.input ?? process.stdin;
+    const interactive = dependencies.terminal?.inputIsTTY ?? Boolean((input as { isTTY?: boolean }).isTTY);
+    let lines: LineInput | undefined;
+    const controller = new AbortController();
+    const cancel = (): void => { controller.abort(); lines?.close(); };
+    process.once("SIGINT", cancel);
+    try {
+      const result = await runSkillsHubCommand({ command: parsedCommand, directory: skillsDirectoryFor(dependencies), write, interactive,
+        signal: controller.signal, confirm: async () => {
+          lines ??= createLineInput({ input, write, terminal: interactive, choices: () => [], interrupt: cancel });
+          lines.approval();
+          const answer = await createAnswerSource(() => lines!.next()).next(controller.signal);
+          return !answer.done && answer.value.trim() === "yes";
+        } });
+      if (!result.ok) throw new Error(`Skills Hub action failed (${result.error.code}).`);
+    } finally { lines?.close(); process.removeListener("SIGINT", cancel); }
+    return;
+  }
+  if (parsedCommand.kind === "plugins") {
+    if (!dependencies.configPath) throw new PluginManagementContractError("UNAVAILABLE");
+    const input = dependencies.input ?? process.stdin;
+    const interactive = dependencies.terminal?.inputIsTTY ?? Boolean((input as { isTTY?: boolean }).isTTY);
+    let lines: LineInput | undefined;
+    const controller = new AbortController();
+    const cancel = (): void => { controller.abort(); lines?.close(); };
+    process.once("SIGINT", cancel);
+    try {
+      const result = await runPluginsCommand({ command: parsedCommand, profileDirectory: dirname(dependencies.configPath), write, interactive, signal: controller.signal,
+        confirm: async () => {
+          lines ??= createLineInput({ input, write, terminal: interactive, choices: () => [], interrupt: cancel });
+          lines.approval(); const answer = await createAnswerSource(() => lines!.next()).next(controller.signal);
+          return !answer.done && answer.value === "yes";
+        } });
+      if (!result.ok) throw new Error(`Plugin action failed (${result.error.code}).`);
+    } finally { lines?.close(); process.removeListener("SIGINT", cancel); }
+    return;
+  }
   if (parsedCommand.kind === "skills") {
     await runSkillsCommand({
       command: parsedCommand,
@@ -1807,7 +2208,7 @@ export async function main(
       return;
     }
     if (parsedCommand.action === "delete") {
-      await sessions.delete(parsedCommand.id);
+      if (!await sessions.delete(parsedCommand.id)) throw new Error(`Unable to delete session: ${parsedCommand.id}`);
       write(`Deleted session: ${parsedCommand.id}\n`);
       return;
     }
@@ -1824,9 +2225,18 @@ export async function main(
 
   // Runtime-owned unattended turns compare exact canonical workspace identities.
   const workingDirectory = resumedSession?.workingDirectory ?? await realpath(dependencies.workingDirectory ?? process.cwd());
-  const tools = dependencies.tools ?? await createCodingTools(workingDirectory, {
+  // Interactive plan/MCP tools belong to this client, not to the caller's reusable bindings.
+  const tools = dependencies.tools ? [...dependencies.tools] : await createCodingTools(workingDirectory, {
     maxToolOutputBytes: config.maxToolOutputBytes,
     shellTimeoutMilliseconds: config.shellTimeoutMilliseconds,
+    executionBackend: await createConfiguredExecutionBackend(config.execution, workingDirectory),
+    hostEgress: dependencies.hostEgress,
+    webResearch: dependencies.webResearch,
+    specializedSearch: dependencies.specializedSearch,
+    computerUse: dependencies.computerUse,
+    browser: config.browser,
+    imageGenerator: command.provider === "openai-api" && process.env.OPENAI_API_KEY?.trim()
+      ? createOpenAIImageGenerator() : undefined,
   });
   if (!command.prompt) {
     const store = sessions ?? sessionStoreFor(dependencies, providers);
@@ -1857,6 +2267,8 @@ export async function main(
   const controller = new AbortController();
   const authorizer = createCliAuthorizer(input, renderer, controller.signal);
   const cancelRun = (): void => controller.abort();
+  dependencies.runSignal?.addEventListener("abort", cancelRun, { once: true });
+  if (dependencies.runSignal?.aborted) controller.abort();
   process.once("SIGINT", cancelRun);
   try {
     const memoryStore = memoryStoreFor(dependencies);
@@ -1887,30 +2299,41 @@ export async function main(
     operations.set(parallelSubagents.name, parallelSubagents.operation);
     const runDiagnostics = diagnostics.start({ provider: command.provider, model: selectedModel(providers, command.provider, command.model) });
     plainRunDiagnostics = runDiagnostics;
-    await runAgent({
-      task: command.prompt,
-      inlineContextReferences: true,
+    const result = await runWithProfilePlugins(dependencies, runTools, controller.signal, async (composedTools, runSignal) => {
+      for (const tool of composedTools) operations.set(tool.name, tool.operation);
+      return runAgent({
+      task: command.prompt!,
+      inlineContextReferences: !dependencies.disableInlineContextReferences,
       model,
-      tools: runTools,
+      tools: composedTools,
       lsp: config.lsp,
       workingDirectory,
       projectContext,
       memory,
       authorize: authorizer.authorize,
       onEvent: (event) => renderEvent(event, renderer, operations),
-      signal: controller.signal,
+      signal: runSignal,
       diagnostics: runDiagnostics,
+      });
     });
+    dependencies.onFinalResponse?.(result.finalText);
   } finally {
     process.removeListener("SIGINT", cancelRun);
+    dependencies.runSignal?.removeEventListener("abort", cancelRun);
     authorizer.close();
-    renderer.dispose();
+    try { await disposeConfiguredBrowserTools(tools); } finally { renderer.dispose(); }
   }
   write("\n");
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === realpathSync(process.argv[1])) {
-  void main().catch((error: unknown) => {
+  void (async () => {
+    const launch = selectLaunchMode(process.argv.slice(2), {
+      platform: process.platform, inputIsTTY: Boolean(process.stdin.isTTY), outputIsTTY: Boolean(process.stdout.isTTY),
+    });
+    if (launch.mode === "desktop") process.exitCode = await launchDefaultDesktop();
+    else await main(launch.args);
+  })().catch((error: unknown) => {
     if (error instanceof AgentRunCancelledError) {
       process.exitCode = 130;
       return;

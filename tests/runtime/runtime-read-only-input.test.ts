@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -12,6 +12,7 @@ import type { AgentTool } from "../../dist/tools.js";
 
 test("an unattended read-only turn preserves context without inheriting session WRITE approval", async () => {
   const root = await mkdtemp(join(tmpdir(), "dragons-read-only-input-"));
+  await writeFile(join(root, "probe.txt"), "safe READ still executes");
   let invoked = 0;
   let turn = 0;
   const model: AgentModel = {
@@ -28,9 +29,15 @@ test("an unattended read-only turn preserves context without inheriting session 
         assert.equal(request.tools.some((tool) => tool.name === "write_fixture"), false);
         assert.equal(request.tools.some((tool) => tool.name === "untrusted_read"), false);
         assert.equal(request.tools.some((tool) => tool.name === "read_file"), true);
-        return { responseId: "restricted", text: "", toolCalls: [{ callId: "two", name: "write_fixture", arguments: "{}" }] };
+        return { responseId: "restricted", text: "", toolCalls: [
+          { callId: "two", name: "write_fixture", arguments: "{}" },
+          { callId: "read", name: "read_file", arguments: '{"path":"probe.txt"}' },
+          { callId: "execute", name: "run_shell", arguments: '{"command":"must-not-execute"}' },
+        ] };
       }
       assert.match(request.toolOutputs?.[0]?.output ?? "", /Unknown tool: write_fixture/);
+      assert.match(request.toolOutputs?.[1]?.output ?? "", /safe READ still executes/);
+      assert.match(request.toolOutputs?.[2]?.output ?? "", /Unknown tool: run_shell/);
       return { responseId: "restricted-final", text: "Read-only.", toolCalls: [] };
     },
   };

@@ -1,0 +1,38 @@
+@reference "./style.css";
+
+.session-navigation-content, .management-sidebar-slot, .contextual-navigation {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  gap: var(--navigation-gap);
+}
+.session-navigation-content[hidden], .management-sidebar-slot[hidden], .contextual-navigation[hidden] { display: none; }
+.contextual-navigation > label { font-size: var(--text-caption); color: var(--color-muted-foreground); }
+.management-nav-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  width: 100%;
+  min-height: var(--navigation-row);
+  padding: var(--space-4) var(--space-8);
+  text-align: left;
+}
+.management-nav-item > span { min-width: 0; flex: 1; }
+.management-nav-item svg { flex-shrink: 0; }
+.management-nav-item strong, .management-nav-item small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.management-nav-item strong { font-size: var(--text-body); font-weight: var(--weight-medium); }
+.management-nav-item small { margin-top: var(--space-4); font-size: var(--text-micro); color: var(--color-muted-foreground); }
+.workspace.workspace-page main:has(.inspector:not([hidden])) { grid-template-columns: minmax(0, 1fr); }
+.workspace-page .conversation, .workspace-page #composer, .workspace-page .composer-context { display: none; }
+.workspace-page .composer-dock:not(:has(#approval:not([hidden]))):not(:has(#error:not(:empty))) { display: none; }
+.workspace-page .workspace-page-content { border-left: 0; padding: var(--space-18) var(--space-24); background: var(--color-background); }
+.workspace-page-content > .shell-panel, .workspace-page-content > div > .management-panel { max-width: 960px; margin-inline: auto; }
+
+.profile-dialog { width: min(30rem, calc(100vw - var(--space-32))); max-height: calc(100dvh - var(--space-64)); }
+.profile-dialog p { color: var(--color-muted-foreground); font-size: var(--text-body); line-height: var(--leading-relaxed); margin: var(--space-12) 0; }
+.profile-dialog form { margin-top: var(--space-20); }
+.profile-dialog-actions { display: flex; justify-content: flex-end; gap: var(--space-8); margin-top: var(--space-24); }
+@media (width < theme(--breakpoint-workspace)) {
+  .workspace-page .workspace-page-content { padding: var(--space-16); }
+}

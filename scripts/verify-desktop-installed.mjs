@@ -8,7 +8,7 @@ import { join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { createDragonsRuntime } from '../dist/runtime.js';
 import { createProviderRegistry } from '../dist/provider/registry.js';
-import { runOutcome } from '../tests/acceptance/desktop-acceptance.mjs';
+import { requestDesktopQuit, runOutcome } from '../tests/acceptance/desktop-acceptance.mjs';
 import { createSessionStore } from '../dist/session-store.js';
 import { createSharedRuntimeHost } from '../dist/shared-runtime.js';
 import { startRemoteServer } from '../dist/remote/server.js';
@@ -88,7 +88,7 @@ try {
       if (error?.name !== 'TimeoutError') throw error;
       continue;
     }
-    page = pages.find((entry) => entry.type === 'page' && entry.url.endsWith('/desktop/index.html'));
+    page = pages.find((entry) => entry.type === 'page' && entry.url.split('#', 1)[0].endsWith('/desktop/ui/index.html'));
     if (page) break;
     await new Promise((r) => setTimeout(r, 100));
   }
@@ -130,9 +130,7 @@ try {
   assert.deepEqual(outcomes, ['completed']);
   stage = 'quit';
   const exited = once(child, 'exit', { signal: AbortSignal.timeout(5000) });
-  // Close the real page: window-all-closed -> before-quit -> runtime disposal.
-  // SIGTERM is forced termination on Windows and cannot establish graceful quit.
-  socket.send(JSON.stringify({ id: ++sequence, method: 'Page.close' }));
+  requestDesktopQuit(child, socket, ++sequence);
   const [exitCode, exitSignal] = await exited;
   assert.equal(exitCode, 0);
   assert.equal(exitSignal, null);

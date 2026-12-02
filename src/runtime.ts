@@ -1,6 +1,11 @@
 import { createSessionHistoryRecorder, createSessionSearchTools } from "./session-search.js";
+import { withCommittedSessionTitle } from "./session-title.js";
+import { browserReadConversationPrefix } from "./session-conversation-recovery.js";
+import { mergeProfilePluginTools } from "./plugin-management.js";
 import { contextUrlFromArguments, INLINE_URL_TOOL } from "./inline-context-url.js";
 import { lspApprovalFromArguments, type LspApproval } from "./lsp-approval.js";
+import { CHROME_READ, createChromeReadTools, isChromeReadTool, isChromeRecipient, type ChromeReadBridge, type ChromeRecipient, type AuthorizeBrowserRead } from "./desktop/chrome-read-tools.js";
+import type { ChromeReadGrants } from "./desktop/chrome-read-grants.js";
 import { randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 
@@ -8,6 +13,7 @@ import {
   AgentRunCancelledError,
   runAgent,
   type AgentEvent,
+  type AgentOperationCompletion,
   type AgentRunResult,
   type AgentUsage,
   type ToolAuthorizationDecision,
@@ -39,19 +45,40 @@ import {
   createSessionStore,
   getDragonsSessionDirectory,
   type DragonsSession,
+  type SessionMessage,
   type SessionStore,
 } from "./session-store.js";
 import { createSkillsContext, getDragonsSkillsDirectory } from "./skills.js";
 import { createSubagentTool } from "./subagents.js";
+import { parseSubagentModelSelection, type SubagentModelSelection } from "./subagent-model.js";
 import { SessionCheckpoints, checkpointCommand, isCheckpointCommand } from "./checkpoint.js";
 import { createCodingTools, createReadTools, type AgentTool } from "./tools.js";
+import { appLaunchChat, createAppLaunchTools, type AppLauncher } from "./desktop/app-launch.js";
+import { createMacTabRun, macTabChat, type MacTabScope } from "./desktop/mac-tab-chat.js";
+import { disposeConfiguredBrowserTools } from "./configured-browser-tools.js";
 import { toolMutationWarning } from "./tool-mutation-warning.js";
 import { RuntimeTextRedactor } from "./runtime-redaction.js";
+import { CHAT_OPERATION_MAX_RETAINED, CHAT_OPERATION_MAX_RETAINED_BYTES, type ChatOperationProjection } from "./chat-presentation-contracts.js";
 
 const MAX_RUNTIME_INPUT_CHARACTERS = 64_000;
 const MCP_SERVER_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/;
 export const DEFAULT_MAX_RUNTIME_EVENT_TEXT_BYTES = 8_192;
 export const DEFAULT_MAX_RUNTIME_QUEUED_EVENTS = 256;
+
+type PlanApprovalScope = { kind: "plan_set_status"; taskId: string; status: "TODO" | "IN_PROGRESS" | "DONE" };
+
+function planApprovalFromArguments(input: string): PlanApprovalScope | undefined {
+  if (input.length > 256) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(input);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const value = parsed as Record<string, unknown>;
+    if (Object.keys(value).length !== 2 || !Object.hasOwn(value, "id") || !Object.hasOwn(value, "status")) return undefined;
+    if (typeof value.id !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value.id)) return undefined;
+    if (value.status !== "TODO" && value.status !== "IN_PROGRESS" && value.status !== "DONE") return undefined;
+    return { kind: "plan_set_status", taskId: value.id, status: value.status };
+  } catch { return undefined; }
+}
 
 /** Process-local leases let facades share one injected MCP manager without closing each other's connections. */
 const runtimeMcpConnectionLeases = new WeakMap<McpClientManager, Map<string, number>>();
@@ -133,7 +160,10 @@ export class RuntimeRunError extends Error {
   }
 }
 
-export type RuntimeApprovalDecision = "allow_once" | "allow_session" | "deny";
+/** Only the trusted local chat bridge can set this non-serializable admission field. */
+export const chromeChat = Symbol("local foreground personal browser");
+export type PersonalBrowserChat = { grants?: ChromeReadGrants; bridge?: ChromeReadBridge };
+export type RuntimeApprovalDecision = "allow_once" | "allow_session" | "allow_site" | "deny";
 
 export type ResolveRuntimeAuthorization = {
   runId: string;
@@ -151,6 +181,8 @@ export type ResolveRuntimeMemorySuggestion = AcknowledgeRuntimeMemorySuggestion 
   decision: "accept" | "reject";
 };
 
+type CommittedMessagePair = Record<"user" | "assistant", { id: string; at: string }>;
+
 /** Client-facing events are structured and deliberately exclude tool arguments and continuation state. */
 export type RuntimeEvent =
   | { type: "run_started"; runId: string; sessionId: string; provider: ProviderId; model: string }
@@ -166,11 +198,16 @@ export type RuntimeEvent =
     ok?: boolean;
     output?: string;
     mutationWarning?: string;
+    operationId?: string;
   }
-  | { type: "approval_requested"; runId: string; sessionId: string; approvalId: string; toolName: string; operation: "WRITE" | "EXECUTE"; lspApproval?: LspApproval; contextUrl?: string }
+  // The runtime binds session/run/operation. Only the owning Desktop attachment
+  // may supply lifecycle; neither provider nor persisted transcript supplies it.
+  | { type: "operation_patch"; runId: string; sessionId: string;
+      projection: Omit<ChatOperationProjection, "lifecycle"> & { lifecycle?: string } }
+  | { type: "approval_requested"; runId: string; sessionId: string; approvalId: string; toolName: string; operation: "WRITE" | "EXECUTE"; lspApproval?: LspApproval; contextUrl?: string; planApproval?: PlanApprovalScope; browserOrigin?: string; browserRecipient?: ChromeRecipient; rememberBrowserSite?: true }
   | { type: "memory_suggestion"; runId: string; sessionId: string; suggestionId: string; scope: "USER" | "PROJECT"; body: string; reason?: string }
   | { type: "event_stream_truncated"; runId: string; sessionId: string }
-  | { type: "run_completed"; runId: string; sessionId: string; result: RuntimeRunResult }
+  | { type: "run_completed"; runId: string; sessionId: string; result: RuntimeRunResult; committedMessages?: CommittedMessagePair }
   | { type: "run_failed"; runId: string; sessionId: string; message: string }
   | { type: "run_cancelled"; runId: string; sessionId: string };
 
@@ -183,10 +220,19 @@ export type RuntimeRunHandle = {
 };
 
 export type SendUserInput = {
+  [chromeChat]?: PersonalBrowserChat;
+  [appLaunchChat]?: AppLauncher;
+  [macTabChat]?: MacTabScope;
+  /** Trusted foreground opt-in only; host must separately inject the learning service. */
+  skillLearning?: boolean;
+  /** Explicit local foreground host opt-in; never forwarded from remote/model commands. */
+  profilePlugins?: boolean;
   sessionId: string;
   content: string;
   /** For unattended session-local turns: built-in READ tools only, no approval reuse or hooks. */
   readOnly?: boolean;
+  /** Explicit per-run restriction; no model-callable tools or nested agents. */
+  noTools?: boolean;
 };
 
 export type CreateRuntimeSession = {
@@ -251,7 +297,10 @@ export type CancelRuntimeBackgroundTask = {
 };
 
 /** Trusted-host dependencies; none are returned from the client-facing runtime surface. */
+import { collectResponseUsage, contextSize, measuredRun, type ProfileUsage, type UsageRun } from "./profile-usage.js";
+
 export type DragonsRuntimeOptions = {
+  profileUsage?: Pick<ProfileUsage, "recordRun">;
   lsp?: import("./lsp-diagnostics.js").LspConfig;
   workingDirectory: string;
   providerRegistry?: ProviderRegistry;
@@ -259,6 +308,8 @@ export type DragonsRuntimeOptions = {
   tools?: AgentTool[];
   /** Trusted host registrations only; manifests discovered on disk never execute automatically. */
   pluginRegistry?: PluginRegistry;
+  /** Host-owned service, consumed only with SendUserInput.profilePlugins on ordinary foreground turns. */
+  profilePlugins?: import("./plugin-management.js").PluginManagementService;
   /** Declarative host-owned event bindings; effects require approval on each trigger. */
   lifecycleHooks?: readonly import("./lifecycle-hooks.js").LifecycleHook[];
   mcpManager?: McpClientManager;
@@ -269,8 +320,11 @@ export type DragonsRuntimeOptions = {
   skillsDirectory?: string;
   /** Optional host-owned, advisory-only usage recorder; never an authority for activation. */
   skillCurator?: import("./skill-curator.js").SkillCurator;
+  skillLearning?: ReturnType<typeof import("./skill-learning.js").createSkillLearningService>;
   defaultProvider?: ProviderId;
   defaultModel?: string;
+  /** Host-owned opt-in for advisory subagents/plan orchestration only, not background tasks. */
+  subagentModel?: SubagentModelSelection;
   maxTurns?: number;
   contextBudgetChars?: number;
   createRunId?: () => string;
@@ -296,6 +350,10 @@ export type DragonsRuntime = {
 };
 
 type ActiveRun = {
+  measurement?: UsageRun;
+  committedMessages?: CommittedMessagePair;
+  successfullyFinalized?: boolean;
+  learningCompletion?: import("./skill-learning-commit.js").PreparedLearningSession;
   controller: AbortController;
   queue: AsyncEventQueue<RuntimeEvent>;
   pendingApprovals: Map<string, PendingAuthorization>;
@@ -305,6 +363,7 @@ type ActiveRun = {
 };
 
 type PendingAuthorization = {
+  personal?: { remember?: () => void };
   resolve(decision: ToolAuthorizationDecision): void;
 };
 
@@ -353,6 +412,19 @@ class AsyncEventQueue<T> implements AsyncIterable<T> {
     if (this.closed) return;
     this.closed = true;
     while (this.waiters.length > 0) this.waiters.shift()!({ done: true, value: undefined as never });
+  }
+
+  trimRetained(weight: (value: T) => number, maxCount: number, maxBytes: number): boolean {
+    let count = 0; let bytes = 0; let removed = false;
+    // Newest retained evidence wins. Lifecycle/approval events have zero weight
+    // and cannot be evicted by this independent presentation budget.
+    for (let index = this.values.length - 1; index >= 0; index--) {
+      const size = weight(this.values[index]!);
+      if (!size) continue;
+      if (count >= maxCount || bytes + size > maxBytes) { this.values.splice(index, 1); removed = true; }
+      else { count++; bytes += size; }
+    }
+    return removed;
   }
 
   [Symbol.asyncIterator](): AsyncIterator<T> {
@@ -443,6 +515,9 @@ function checkedInput(input: SendUserInput): string {
   if (!input || typeof input.sessionId !== "string" || !input.sessionId) throw new Error("A runtime session ID is required.");
   if (typeof input.content !== "string") throw new Error("Runtime user input must be a string.");
   if (input.readOnly !== undefined && typeof input.readOnly !== "boolean") throw new Error("Runtime read-only mode must be a boolean.");
+  if (input.noTools !== undefined && typeof input.noTools !== "boolean") throw new Error("Runtime no-tools mode must be a boolean.");
+  if (input.profilePlugins !== undefined && typeof input.profilePlugins !== "boolean") throw new Error("Runtime profile-plugin opt-in must be a boolean.");
+  if (input.skillLearning !== undefined && typeof input.skillLearning !== "boolean") throw new Error("Runtime skill-learning opt-in must be a boolean.");
   const content = input.content.trim();
   if (!content) throw new Error("Runtime user input must not be empty.");
   if (content.length > MAX_RUNTIME_INPUT_CHARACTERS) throw new Error(`Runtime user input exceeds the ${MAX_RUNTIME_INPUT_CHARACTERS}-character limit.`);
@@ -475,6 +550,7 @@ class DragonsRuntimeCore implements DragonsRuntime {
     private readonly sessionStore: SessionStore,
     private readonly tools: AgentTool[],
     private readonly pluginRegistry: PluginRegistry | undefined,
+    private readonly profilePlugins: import("./plugin-management.js").PluginManagementService | undefined,
     private readonly lifecycleHooks: readonly import("./lifecycle-hooks.js").LifecycleHook[] | undefined,
     private readonly mcpManager: McpClientManager | undefined,
     private readonly backgroundTasks: BackgroundTaskManager,
@@ -482,8 +558,11 @@ class DragonsRuntimeCore implements DragonsRuntime {
     private readonly diagnostics: RuntimeDiagnosticsService,
     private readonly skillsDirectory: string,
     private readonly skillCurator: import("./skill-curator.js").SkillCurator | undefined,
+    private readonly skillLearning: DragonsRuntimeOptions["skillLearning"],
+    private readonly profileUsage: DragonsRuntimeOptions["profileUsage"],
     private readonly defaultProvider: ProviderId,
     private readonly defaultModel: string | undefined,
+    private readonly subagentModel: Readonly<SubagentModelSelection> | undefined,
     private readonly maxTurns: number | undefined,
     private readonly contextBudgetChars: number | undefined,
     private readonly createRunId: () => string,
@@ -522,11 +601,11 @@ class DragonsRuntimeCore implements DragonsRuntime {
     if (!options || typeof options !== "object" || Array.isArray(options)) throw new Error("Runtime status options must be an object.");
     if (options.sessionId !== undefined && typeof options.sessionId !== "string") throw new Error("Runtime session ID must be a string.");
     const session = options.sessionId === undefined ? undefined : await this.loadOwnedSession(options.sessionId);
-    const continuationCharacters = session?.continuation === undefined ? 0 : JSON.stringify(session.continuation).length;
+    const characters = session ? contextSize(session) : 0;
     return {
       ...(session === undefined ? {} : { session: publicSession(session) }),
       activeRunId: session === undefined ? undefined : this.activeRunIdsBySession.get(session.id),
-      contextCharacters: (session?.messages.reduce((total, message) => total + message.content.length, 0) ?? 0) + continuationCharacters,
+      contextCharacters: characters,
       contextBudgetChars: this.contextBudgetChars ?? DEFAULT_CONTEXT_BUDGET_CHARS,
       recentDiagnostics: this.diagnostics.recent(),
     };
@@ -637,6 +716,9 @@ class DragonsRuntimeCore implements DragonsRuntime {
   async sendUserInput(input: SendUserInput): Promise<RuntimeRunHandle> {
     this.assertOpen();
     const content = checkedInput(input);
+    const submittedAt = new Date().toISOString();
+    const readOnly = input.readOnly === true;
+    const noTools = input.noTools === true;
     if (this.activeRunIdsBySession.has(input.sessionId) || this.pendingAdmissions.has(input.sessionId)) throw new Error("This Dragons session already has an active run.");
     if (this.activeRuns.size + this.pendingAdmissions.size >= 128) throw new Error("Runtime foreground admission limit reached.");
     this.pendingAdmissions.add(input.sessionId);
@@ -660,12 +742,31 @@ class DragonsRuntimeCore implements DragonsRuntime {
       this.enqueueRuntimeEvent(active, { type: "run_started", runId, sessionId: session.id, provider: session.provider, model: session.model });
 
       const releaseExecution = release;
-      active.completion = this.executeRun(runId, session, content, controller.signal, active, checkpoints, input.readOnly === true)
+      const foreground = !readOnly && !noTools;
+      const execute = (tools: readonly AgentTool[], signal: AbortSignal) => this.executeRun(runId, session, content, signal, active, checkpoints, readOnly, noTools, tools, input.skillLearning === true, submittedAt,
+        foreground ? input[chromeChat] : undefined, foreground ? input[appLaunchChat] : undefined, foreground ? input[macTabChat] : undefined);
+      active.completion = (input.profilePlugins === true && !readOnly && !noTools && !isCheckpointCommand(content) && this.profilePlugins
+        ? this.profilePlugins.run(execute, controller.signal) : execute([], controller.signal))
         // Cleanup must settle before terminal success/failure and share their safe error boundary.
         .finally(async () => { await releaseExecution?.(); })
-        .then((result) => {
+        .then(async (result) => {
           this.flushAssistantText(active, runId, session.id);
-          this.enqueueRuntimeEvent(active, { type: "run_completed", runId, sessionId: session.id, result });
+          if (active.learningCompletion) {
+            const finalize = () => {
+              if (controller.signal.aborted || this.disposed || this.activeRuns.get(runId) !== active) return false;
+              active.successfullyFinalized = true;
+              return true;
+            };
+            await active.learningCompletion.complete(finalize);
+            if (!active.successfullyFinalized && !finalize()) throw new AgentRunCancelledError();
+          }
+          if (active.measurement && this.profileUsage) {
+            if (!active.successfullyFinalized && (controller.signal.aborted || this.disposed)) throw new AgentRunCancelledError();
+            active.successfullyFinalized = true;
+            try { await this.profileUsage.recordRun(active.measurement); } catch { /* Advisory; coverage is partial. */ }
+          }
+          this.enqueueRuntimeEvent(active, { type: "run_completed", runId, sessionId: session.id, result,
+            ...(active.committedMessages ? { committedMessages: active.committedMessages } : {}) });
           return result;
         })
         .catch(async (error: unknown) => {
@@ -679,8 +780,9 @@ class DragonsRuntimeCore implements DragonsRuntime {
           this.enqueueRuntimeEvent(active, { type: "run_failed", runId, sessionId: session.id, message });
           throw new RuntimeRunError(message);
         })
-        .finally(() => {
+        .finally(async () => {
           try {
+            await active.learningCompletion?.dispose();
             this.denyPendingAuthorizations(active);
             queue.close();
           } finally {
@@ -712,7 +814,7 @@ class DragonsRuntimeCore implements DragonsRuntime {
 
   cancelRun(runId: string): boolean {
     const active = this.activeRuns.get(runId);
-    if (!active || active.controller.signal.aborted) return false;
+    if (!active || active.controller.signal.aborted || active.successfullyFinalized) return false;
     active.controller.abort();
     return true;
   }
@@ -723,7 +825,9 @@ class DragonsRuntimeCore implements DragonsRuntime {
     const active = this.activeRuns.get(input.runId);
     const pending = active?.pendingApprovals.get(input.approvalId);
     if (!pending) return false;
-    if (input.decision === "allow_once") pending.resolve(true);
+    if (input.decision === "allow_site" && pending.personal?.remember) { pending.personal.remember(); pending.resolve(true); }
+    else if (input.decision === "allow_session" && pending.personal) pending.resolve(false);
+    else if (input.decision === "allow_once") pending.resolve(true);
     else if (input.decision === "allow_session") pending.resolve("session");
     else if (input.decision === "deny") pending.resolve(false);
     else return false;
@@ -775,6 +879,7 @@ class DragonsRuntimeCore implements DragonsRuntime {
     this.sessionApprovalsBySession.clear();
     for (const history of this.checkpointsBySession.values()) history.clear();
     this.checkpointsBySession.clear();
+    await disposeConfiguredBrowserTools(this.tools);
   }
 
   private admitCheckpointHistory(sessionId: string): SessionCheckpoints {
@@ -807,8 +912,16 @@ class DragonsRuntimeCore implements DragonsRuntime {
     active: ActiveRun,
     checkpoints: SessionCheckpoints,
     readOnly: boolean,
+    noTools: boolean,
+    profileTools: readonly AgentTool[],
+    learningOptIn: boolean,
+    submittedAt: string,
+    personalBrowser?: PersonalBrowserChat,
+    appLauncher?: AppLauncher,
+    macTabScope?: MacTabScope,
   ): Promise<RuntimeRunResult> {
-    if (!readOnly && isCheckpointCommand(content)) {
+    const project = session.desktop?.organization?.project;
+    if (!readOnly && !noTools && isCheckpointCommand(content)) {
       const local = checkpointCommand(content, checkpoints);
       return publicResult(await runAgent({ task: content, ...local, workingDirectory: this.workingDirectory, checkpoints, signal, maxTurns: 2,
         authorize: (request, approvalSignal) => this.requestAuthorization(runId, session.id, request, approvalSignal ?? signal, active),
@@ -827,12 +940,13 @@ class DragonsRuntimeCore implements DragonsRuntime {
     const provider = this.providerRegistry.get(session.provider);
     const plan: DragonsPlan = { version: 1, tasks: planTasks };
     // Children deliberately have no adoption hook: they cannot change the parent session identity.
-    const createModel = () => this.providerRegistry.createModel(session.provider, { model: session.model });
+    const createModel = () => this.providerRegistry.createModel(this.subagentModel?.provider ?? session.provider,
+      { model: this.subagentModel?.model ?? session.model });
     const createParentModel = () => this.providerRegistry.createModel(session.provider, { model: session.model }, async (target) => {
-      if (signal.aborted || this.disposed) return false;
+      if (signal.aborted || this.disposed || browserDisclosed) return false;
       const adopt = (current: DragonsSession): DragonsSession => {
         if (signal.aborted || this.disposed) throw new Error("Fallback identity adoption cancelled.");
-        if (current.provider !== session.provider || current.model !== session.model || current.continuation !== undefined) {
+        if (current.provider !== session.provider || current.model !== session.model || current.continuation !== undefined || current.browserReadRecovery) {
           throw new Error("Fallback identity adoption requires an unchanged fresh session.");
         }
         const { continuation: _old, ...fresh } = current;
@@ -855,7 +969,9 @@ class DragonsRuntimeCore implements DragonsRuntime {
       onSuggestion: (suggestion) => this.presentMemorySuggestion(runId, session.id, suggestion, signal, active),
     });
     const historyRecorder = createSessionHistoryRecorder();
-    const advisoryTools = readOnly ? [] : [...this.tools, ...(this.mcpManager?.tools() ?? []), memorySuggestionTool, ...createSessionSearchTools(this.sessionStore, this.workingDirectory), ...(this.pluginRegistry?.tools() ?? [])];
+    let browserDisclosed = false;
+    const macTabs = macTabScope && createMacTabRun(macTabScope, () => ({ provider: session.provider, model: session.model }), () => { browserDisclosed = true; });
+    const advisoryTools = readOnly ? [] : [...this.tools.filter(tool => !isChromeReadTool(tool)), ...(this.mcpManager?.tools() ?? []), memorySuggestionTool, ...createSessionSearchTools(this.sessionStore, this.workingDirectory), ...(this.pluginRegistry?.tools() ?? [])];
     const getPlan = async (): Promise<DragonsPlan> => ({ version: 1, tasks: await planStore.list() });
     const authorizeNested = (request: { name: string; task: string }) => this.requestAuthorization(runId, session.id, {
       name: request.name,
@@ -895,6 +1011,9 @@ class DragonsRuntimeCore implements DragonsRuntime {
     });
     const normalTools = [
       ...advisoryTools,
+      ...(personalBrowser?.bridge ? createChromeReadTools(personalBrowser.bridge) : personalBrowser ? this.tools.filter(isChromeReadTool) : []),
+      ...(appLauncher ? createAppLaunchTools(appLauncher) : []),
+      ...(macTabs?.tools ?? []),
       ...createPlanTools(() => planStore),
       subagentTool,
       parallelSubagentTool,
@@ -902,19 +1021,43 @@ class DragonsRuntimeCore implements DragonsRuntime {
     ];
     // Never trust a host/plugin READ label for an unattended run: only built-in
     // workspace-bound tools, without MCP, nested agents or plan mutations.
-    const runTools = readOnly ? await createReadTools(this.workingDirectory) : normalTools;
-    if (new Set(runTools.map((tool) => tool.name)).size !== runTools.length) throw new Error("Plugin tool name conflicts with an existing tool.");
+    const runTools = mergeProfilePluginTools(noTools ? [] : readOnly ? await createReadTools(this.workingDirectory) : normalTools, profileTools);
     const toolOperations = new Map(runTools.map((tool) => [tool.name, tool.operation]));
     const sessionApprovals = readOnly ? new Set<string>() : (this.sessionApprovalsBySession.get(session.id) ?? new Set<string>());
     if (!readOnly) this.sessionApprovalsBySession.set(session.id, sessionApprovals);
     const runDiagnostics = this.diagnostics.start({ sessionId: session.id, provider: session.provider, model: session.model });
-    const result = await runAgent({
+    let completedAt = submittedAt;
+    const usage = this.profileUsage ? collectResponseUsage() : undefined;
+    const authorizeBrowserRead: AuthorizeBrowserRead | undefined = personalBrowser && (async (origin, scopeSignal) => {
+      const grants = personalBrowser.grants;
+      const recipient = { provider: session.provider, model: session.model };
+      if (!isChromeRecipient(recipient)) return null;
+      const state = grants?.snapshot(origin, recipient);
+      const valid = () => !scopeSignal.aborted && session.provider === recipient.provider && session.model === recipient.model
+        && (!state || grants?.snapshot(origin, recipient).revision === state.revision);
+      const disclosed = () => { browserDisclosed = true; };
+      if (state?.granted) return { valid, complete: disclosed };
+      let remember = false;
+      const decision = await this.requestAuthorization(runId, session.id, { name: CHROME_READ, operation: "EXECUTE", arguments: "{}" }, scopeSignal, active,
+        { origin, recipient, ...(grants ? { remember: () => { remember = true; } } : {}) });
+      if (decision !== true || !valid()) return null;
+      return { valid, complete() {
+        if (remember && (!state || !grants?.remember(origin, recipient, state.revision))) throw new Error("Site grant not saved.");
+        disclosed();
+      } };
+    });
+    const execute = (runSignal: AbortSignal) => runAgent({
+      macTabs,
+      authorizeBrowserRead,
+      onResponseUsage: usage?.observe,
       task: content,
-      inlineContextReferences: !readOnly,
+      conversationPrefix: browserReadConversationPrefix(session, this.contextBudgetChars),
+      snapshotHistory: session.snapshotHistory,
+      inlineContextReferences: !readOnly && !noTools,
       model: createParentModel(),
       tools: runTools,
-      lsp: readOnly ? undefined : this.lsp,
-      programmaticTools: !readOnly,
+      lsp: readOnly || noTools ? undefined : this.lsp,
+      programmaticTools: !readOnly && !noTools,
       workingDirectory: this.workingDirectory,
       projectContext,
       skills,
@@ -924,39 +1067,67 @@ class DragonsRuntimeCore implements DragonsRuntime {
       continuationState: session.continuation?.providerState,
       maxTurns: readOnly ? Math.min(this.maxTurns ?? 8, 8) : this.maxTurns,
       maxToolCalls: readOnly ? 16 : undefined,
-      lifecycleHooks: readOnly ? undefined : this.lifecycleHooks,
+      lifecycleHooks: readOnly || noTools ? undefined : this.lifecycleHooks,
       sessionStarting: session.messages.length === 0,
       contextBudgetChars: this.contextBudgetChars,
-      signal,
+      signal: runSignal,
       sessionApprovals,
       checkpoints,
-      authorize: readOnly ? async () => false : (request, approvalSignal) => this.requestAuthorization(runId, session.id, request, approvalSignal ?? signal, active),
-      onEvent: (event) => { historyRecorder.observe(event); this.forwardAgentEvent(event, runId, session.id, active, toolOperations); },
-      diagnostics: runDiagnostics,
-    });
-    const completedAt = new Date().toISOString();
-    const updateSession = (current: DragonsSession): DragonsSession => ({
-      ...current,
-      updatedAt: completedAt,
-      toolHistory: historyRecorder.merge(current),
-      messages: compactSessionMessages([
-        ...current.messages,
-        { role: "user", content, createdAt: completedAt },
-        { role: "assistant", content: result.finalText, createdAt: completedAt },
-      ], Math.max(1, Math.floor((this.contextBudgetChars ?? DEFAULT_CONTEXT_BUDGET_CHARS) / 2))),
-      continuation: {
-        responseId: result.responseId,
-        ...(result.continuationState === undefined ? {} : { providerState: result.continuationState }),
+      authorize: readOnly ? async (request) => request.operation === "READ" : (request, approvalSignal) => this.requestAuthorization(runId, session.id, request, approvalSignal ?? signal, active),
+      onEvent: (event) => {
+        historyRecorder.observe(event); this.forwardAgentEvent(event, runId, session.id, active, toolOperations);
       },
-    });
+      onOperationCompleted: (event) => this.forwardAgentEvent(event, runId, session.id, active, toolOperations),
+      diagnostics: runDiagnostics,
+    }).then(result => { completedAt = new Date().toISOString(); return result; });
+    const userId = randomUUID(); const assistantId = randomUUID();
+    const recordCommittedPair = (saved: DragonsSession) => {
+      if (usage) active.measurement = { ...measuredRun(runId, saved, usage.total(), this.contextBudgetChars ?? DEFAULT_CONTEXT_BUDGET_CHARS), project };
+      const user = saved.messages.at(-2); const assistant = saved.messages.at(-1);
+      if (user?.role === "user" && user.id === userId && assistant?.role === "assistant" && assistant.id === assistantId) {
+        active.committedMessages = { user: { id: userId, at: user.createdAt }, assistant: { id: assistantId, at: assistant.createdAt } };
+      }
+    };
+    const updateSession = (current: DragonsSession, result: AgentRunResult): DragonsSession => {
+      const exchange: SessionMessage[] = [
+        { id: userId, role: "user", content, createdAt: submittedAt, timeProvenance: "host_submission" },
+        { id: assistantId, role: "assistant", content: result.finalText, createdAt: completedAt, timeProvenance: "host_completion" },
+      ];
+      return {
+        // Custom save-only stores have no latest-metadata transaction: do not auto-name.
+        ...(this.sessionStore.mutate ? withCommittedSessionTitle(current, exchange) : current),
+        updatedAt: completedAt,
+        toolHistory: historyRecorder.merge(current),
+        messages: compactSessionMessages([
+          ...current.messages,
+          ...exchange,
+        ], Math.max(1, Math.floor((this.contextBudgetChars ?? DEFAULT_CONTEXT_BUDGET_CHARS) / 2))),
+        // Provider continuations can embed complete raw tool output. Do not retain them after disclosure.
+        browserReadRecovery: browserDisclosed ? { provider: session.provider, model: session.model } : undefined,
+        continuation: browserDisclosed ? undefined : {
+          responseId: result.responseId,
+          ...(result.continuationState === undefined ? {} : { providerState: result.continuationState }),
+        },
+      };
+    };
+    if (learningOptIn && !readOnly && !noTools && this.skillLearning) {
+      const committed = await this.skillLearning.runSession({ store: this.sessionStore, sessionId: session.id, signal,
+        run: execute, update: updateSession,
+      });
+      active.learningCompletion = committed;
+      recordCommittedPair(committed.saved);
+      return publicResult(committed.result);
+    }
+    const result = await execute(signal);
     const saved = this.sessionStore.mutate
-      ? await this.sessionStore.mutate(session.id, updateSession)
+      ? await this.sessionStore.mutate(session.id, current => updateSession(current, result))
       : await (async () => {
-        const next = updateSession(session);
+        const next = updateSession(session, result);
         await this.sessionStore.save(next);
         return next;
       })();
     if (!saved) throw new Error(`Runtime session was not found: ${session.id}`);
+    recordCommittedPair(saved);
     // Advisory metrics must not turn a completed and saved conversation into a failed run.
     if (!readOnly && this.skillCurator) await this.skillCurator.recordResolved(skills.skills).catch(() => {});
     return publicResult(result);
@@ -1022,19 +1193,28 @@ class DragonsRuntimeCore implements DragonsRuntime {
    * Prefer retaining interactive and terminal lifecycle events over streamed presentation text.
    */
   private enqueueRuntimeEvent(active: ActiveRun, event: RuntimeEvent): void {
+    if (event.type === "operation_patch") {
+      const weight = (value: RuntimeEvent) => value.type === "operation_patch" ? Buffer.byteLength(JSON.stringify(value)) + 64 : 0;
+      const removed = active.queue.trimRetained(weight, CHAT_OPERATION_MAX_RETAINED - 1, CHAT_OPERATION_MAX_RETAINED_BYTES - weight(event));
+      if (removed && !active.eventStreamTruncated) {
+        active.eventStreamTruncated = true;
+        this.enqueueRuntimeEvent(active, { type: "event_stream_truncated", runId: event.runId, sessionId: event.sessionId });
+      }
+    }
     if (active.queue.push(event)) return;
 
     if (!active.eventStreamTruncated) {
       active.eventStreamTruncated = true;
       active.queue.replaceFirst(
         { type: "event_stream_truncated", runId: event.runId, sessionId: event.sessionId },
-        (queued) => queued.type === "assistant_delta" || queued.type === "tool_activity",
+        (queued) => queued.type === "assistant_delta" || queued.type === "tool_activity" || queued.type === "operation_patch",
       );
     }
     if (event.type === "assistant_delta") return;
 
     const replaced = active.queue.replaceFirst(event, (queued) => queued.type === "assistant_delta")
       || active.queue.replaceFirst(event, (queued) => queued.type === "tool_activity")
+      || active.queue.replaceFirst(event, (queued) => queued.type === "operation_patch")
       || active.queue.replaceFirst(event, (queued) => (
         queued.type !== "run_started"
         && queued.type !== "approval_requested"
@@ -1050,12 +1230,17 @@ class DragonsRuntimeCore implements DragonsRuntime {
   }
 
   private forwardAgentEvent(
-    event: AgentEvent,
+    event: AgentEvent | AgentOperationCompletion,
     runId: string,
     sessionId: string,
     active: ActiveRun,
     toolOperations: ReadonlyMap<string, "READ" | "WRITE" | "EXECUTE">,
   ): void {
+    if (event.type === "operation_completed") {
+      this.enqueueRuntimeEvent(active, { type: "operation_patch", runId, sessionId,
+        projection: { version: 1, sessionId, runId, operationId: event.operationId, completion: event.completion, changes: event.changes } });
+      return;
+    }
     if (event.type === "message_delta") {
       const text = active.textRedactor.push(event.text);
       if (text) this.enqueueRuntimeEvent(active, { type: "assistant_delta", runId, sessionId, text: boundClientText(text) });
@@ -1063,15 +1248,15 @@ class DragonsRuntimeCore implements DragonsRuntime {
     }
     if (event.type === "authorization_requested" || event.type === "tool_started") this.flushAssistantText(active, runId, sessionId);
     if (event.type === "authorization_requested") {
-      this.enqueueRuntimeEvent(active, { type: "tool_activity", runId, sessionId, toolName: event.name, operation: event.operation, phase: "authorization_requested" });
+      this.enqueueRuntimeEvent(active, { type: "tool_activity", runId, sessionId, toolName: event.name, operation: event.operation, phase: "authorization_requested", ...(event.operationId ? { operationId: event.operationId } : {}) });
       return;
     }
     if (event.type === "authorization_completed") {
-      this.enqueueRuntimeEvent(active, { type: "tool_activity", runId, sessionId, toolName: event.name, operation: event.operation, phase: "authorization_completed", allowed: event.allowed });
+      this.enqueueRuntimeEvent(active, { type: "tool_activity", runId, sessionId, toolName: event.name, operation: event.operation, phase: "authorization_completed", allowed: event.allowed, ...(event.operationId ? { operationId: event.operationId } : {}) });
       return;
     }
     if (event.type === "tool_started") {
-      this.enqueueRuntimeEvent(active, { type: "tool_activity", runId, sessionId, toolName: event.name, operation: toolOperations.get(event.name), phase: "started" });
+      this.enqueueRuntimeEvent(active, { type: "tool_activity", runId, sessionId, toolName: event.name, operation: toolOperations.get(event.name), phase: "started", ...(event.operationId ? { operationId: event.operationId } : {}) });
       return;
     }
     if (event.type === "tool_completed") {
@@ -1083,7 +1268,8 @@ class DragonsRuntimeCore implements DragonsRuntime {
         operation: toolOperations.get(event.name),
         phase: "completed",
         ok: event.result.ok,
-        output: boundedClientText(event.result.output),
+        output: event.name === CHROME_READ ? "Personal browser read " + (event.result.ok ? "completed." : "unavailable.") : boundedClientText(event.result.output),
+        ...(event.operationId ? { operationId: event.operationId } : {}),
         ...(toolMutationWarning(event.result) ? { mutationWarning: toolMutationWarning(event.result) } : {}),
       });
     }
@@ -1095,6 +1281,7 @@ class DragonsRuntimeCore implements DragonsRuntime {
     request: ToolAuthorizationRequest,
     signal: AbortSignal,
     active: ActiveRun,
+    personal?: { origin: string; recipient: ChromeRecipient; remember?: () => void },
   ): ToolAuthorizationDecision | Promise<ToolAuthorizationDecision> {
     const operation = request.operation;
     if (operation === "READ") return true;
@@ -1103,6 +1290,8 @@ class DragonsRuntimeCore implements DragonsRuntime {
     if (request.name === "lsp_diagnostics_start" && (operation !== "EXECUTE" || !lspApproval)) return false;
     const contextUrl = request.name === INLINE_URL_TOOL ? contextUrlFromArguments(request.arguments) : undefined;
     if (request.name === INLINE_URL_TOOL && (operation !== "EXECUTE" || !contextUrl)) return false;
+    const planApproval = request.name === "plan_set_status" && operation === "WRITE"
+      ? planApprovalFromArguments(request.arguments) : undefined;
     const approvalId = randomUUID();
     return new Promise<ToolAuthorizationDecision>((resolve) => {
       const settle = (decision: ToolAuthorizationDecision): void => {
@@ -1113,7 +1302,7 @@ class DragonsRuntimeCore implements DragonsRuntime {
         resolve(decision);
       };
       const abort = (): void => settle(false);
-      active.pendingApprovals.set(approvalId, { resolve: settle });
+      active.pendingApprovals.set(approvalId, { resolve: settle, personal });
       signal.addEventListener("abort", abort, { once: true });
       if (signal.aborted) {
         settle(false);
@@ -1128,6 +1317,8 @@ class DragonsRuntimeCore implements DragonsRuntime {
         operation,
         ...(lspApproval ? { lspApproval } : {}),
         ...(contextUrl ? { contextUrl } : {}),
+        ...(planApproval ? { planApproval } : {}),
+        ...(personal ? { browserOrigin: personal.origin, browserRecipient: personal.recipient, ...(personal.remember ? { rememberBrowserSite: true } : {}) } : {}),
       });
     });
   }
@@ -1177,6 +1368,8 @@ export async function createDragonsRuntime(options: DragonsRuntimeOptions): Prom
   if (providerIds.length === 0) throw new Error("A runtime requires at least one provider.");
   const defaultProvider = options.defaultProvider ?? providerIds[0]!;
   providerRegistry.get(defaultProvider);
+  const subagentModel = options.subagentModel === undefined ? undefined
+    : Object.freeze(parseSubagentModelSelection(options.subagentModel, providerIds));
   const sessionStore = options.sessionStore ?? createSessionStore(getDragonsSessionDirectory(), { providerIds });
   const tools = options.tools ? [...options.tools] : await createCodingTools(workingDirectory);
   const backgroundTasks = options.backgroundTasks ?? new BackgroundTaskManager();
@@ -1188,6 +1381,7 @@ export async function createDragonsRuntime(options: DragonsRuntimeOptions): Prom
     sessionStore,
     tools,
     options.pluginRegistry,
+    options.profilePlugins,
     options.lifecycleHooks,
     options.mcpManager,
     backgroundTasks,
@@ -1195,8 +1389,11 @@ export async function createDragonsRuntime(options: DragonsRuntimeOptions): Prom
     diagnostics,
     options.skillsDirectory ?? getDragonsSkillsDirectory(),
     options.skillCurator,
+    options.skillLearning,
+    options.profileUsage,
     defaultProvider,
     options.defaultModel,
+    subagentModel,
     options.maxTurns,
     options.contextBudgetChars,
     options.createRunId ?? randomUUID,

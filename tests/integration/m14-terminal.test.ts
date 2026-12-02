@@ -56,7 +56,8 @@ test("M14 banner and composer render the active TTY identity", () => {
   assert.match(rendered, /██████╗ ██████╗/);
   assert.match(rendered, /ChatGPT Subscription \(Experimental\) · gpt-5\.6-terra/);
   assert.match(rendered, /\/work\/dragons/);
-  assert.match(rendered, /⚕ gpt-5\.6-terra │ ctx -- │ \[░░░░░░░░░░\] idle │ 44s │ ⏲ 0s/);
+  assert.match(rendered, /⚕ gpt-5\.6-terra │ \[░░░░░░░░░░\] idle │ 44s │ ⏲ 0s/);
+  assert.doesNotMatch(rendered, /\bctx\b/);
   assert.match(rendered, /𓆩 DRAGON 𓆪 Ask anything, or type \/ for commands…/);
 });
 
@@ -101,12 +102,11 @@ test("M14 presentation formatters retain real values and concise distinctions", 
   assert.equal(formatElapsedTime(65_000), "1m 05s");
   assert.equal(formatStatusLine({
     model: "gpt-5.6-terra",
-    context: undefined,
     state: "idle",
     frame: 0,
     sessionElapsedMs: 44_000,
     runElapsedMs: undefined,
-  }), "⚕ gpt-5.6-terra │ ctx -- │ [░░░░░░░░░░] idle │ 44s │ ⏲ 0s");
+  }), "⚕ gpt-5.6-terra │ [░░░░░░░░░░] idle │ 44s │ ⏲ 0s");
   assert.equal(formatToolEvent({ name: "read_file", operation: "READ", arguments: '{"path":"src/agent.ts"}' }), "◇ read_file  src/agent.ts");
   assert.equal(formatToolEvent({ name: "edit_file", operation: "WRITE", arguments: '{"path":"src/agent.ts"}' }), "◆ edit_file  src/agent.ts");
   assert.equal(formatToolEvent({ name: "shell", operation: "EXECUTE", arguments: '{"command":"pnpm test"}' }), "▶ shell  pnpm test");
@@ -153,6 +153,7 @@ test("M14 renders a transient TTY activity line and clears it before streamed te
 
   const rendered = output.join("");
   assert.match(rendered, /\[▓░░░░░░░░░\] ⠋ thinking/);
+  assert.doesNotMatch(rendered, /\bctx\b/);
   assert.match(rendered, /\x1b\[2KStreamed text\./);
 });
 
@@ -175,6 +176,7 @@ test("M14 shows the banner only for interactive TTY conversations and preserves 
   });
 
   const interactive = interactiveOutput.join("");
+  assert.doesNotMatch(interactive, /\bctx\b/);
   assert.match(interactive, /██████╗ ██████╗/);
   assert.match(interactive, /ChatGPT Subscription \(Experimental\) · gpt-5\.6-terra/);
   assert.match(interactive, /𓆩 DRAGON 𓆪 Ask anything, or type \/ for commands…/);

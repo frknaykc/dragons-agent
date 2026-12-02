@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "minimum_chrome_version": "106",
+  "name": "Dragons Desktop Pair",
+  "version": "0.2.1",
+  "permissions": ["nativeMessaging"],
+  "incognito": "not_allowed",
+  "action": { "default_popup": "pair.html" }
+}

@@ -1,0 +1,9 @@
+@reference "./style.css";
+
+.plugins-panel .plugin-contributions { margin-top: var(--space-20); padding: var(--space-12); border-radius: var(--radius-sm); overflow-wrap: anywhere; }
+.plugin-contributions header, .plugin-contributions footer { padding: var(--space-8); background: var(--color-surface); border-block: var(--border-width) var(--border-style) var(--color-border); }
+.plugin-contribution-columns { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: var(--space-12); }
+.plugin-contributions p { white-space: pre-wrap; }
+.plugin-contributions button { margin: var(--space-4) var(--space-8) var(--space-4) 0; }
+.tools-navigation > span { color: var(--color-muted-foreground); font-size: var(--text-body); }
+@media (width <= theme(--breakpoint-compact)) { .plugin-contribution-columns { grid-template-columns: minmax(0, 1fr); } }

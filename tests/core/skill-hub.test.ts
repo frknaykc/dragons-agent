@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { link, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -20,6 +20,7 @@ test("bundled skill hub discovers, installs, updates and removes advisory docume
     assert.deepEqual(hub.listSources(), ["bundled"]);
     assert.deepEqual(hub.list().map((entry) => entry.version), ["1.0.0", "1.1.0"]);
     assert.deepEqual(await hub.listInstalled(), []);
+    await assert.rejects(lstat(dir), { code: "ENOENT" });
     const original = await hub.install("bundled", "quick-notes", "1.0.0");
     assert.equal(original.scope, "USER");
     assert.equal(original.name, "Quick Notes");
@@ -82,7 +83,13 @@ test("skill hub accepts a host-registered local source only with pinned digest a
     await hub.remove("local-notes");
     await writeFile(file, "changed");
     await assert.rejects(hub.install("local", "local-notes", "1.0.0"), /pinned record/);
-    await writeFile(file, bytes);
+    const malformed = Buffer.concat([bytes, Buffer.from([0xff])]);
+    await writeFile(file, malformed);
+    const malformedHub = new SkillHub(join(root, "skills"), [{ id: "local", directory, entries: [
+      { ...record, sha256: createHash("sha256").update(malformed).digest("hex") },
+    ] }]);
+    await assert.rejects(malformedHub.install("local", "local-notes", "1.0.0"), /utf-?8/i);
+    await assert.rejects(readFile(join(root, "skills", "local-notes", "SKILL.md")), { code: "ENOENT" });
     await unlink(file);
     await symlink(join(root, "missing"), file);
     await assert.rejects(hub.install("local", "local-notes", "1.0.0"));

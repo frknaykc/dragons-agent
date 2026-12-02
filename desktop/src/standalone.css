@@ -1,0 +1,44 @@
+@import "tailwindcss" source(none);
+@import "./foundation.css";
+@import "./ui-controls.css";
+@import "./ui-states.css";
+@source "../surfaces";
+@source "./components/ui/alert.tsx";
+@source "./components/ui/badge.tsx";
+@source "./components/ui/button.tsx";
+@source "./components/ui/card.tsx";
+@source "./components/ui/code-block.tsx";
+@source "./components/ui/collapsible.tsx";
+@source "./components/ui/field.tsx";
+@source "./components/ui/input.tsx";
+@source "./components/ui/item.tsx";
+@source "./components/ui/label.tsx";
+@source "./components/ui/native-select.tsx";
+@source "./components/ui/separator.tsx";
+@source "./components/ui/textarea.tsx";
+
+/* Chromium's extension stylesheet defines its own body font. Carry the shared
+   root typography, including user-selected platform fallbacks, into controls. */
+body { font: inherit; color: inherit; }
+
+/* Independent documents use a scrolling page. Only workspace panes own their scroll. */
+.surface-page {
+  display: grid;
+  align-content: start;
+  gap: var(--space-12);
+  padding: var(--space-16);
+  overflow-wrap: anywhere;
+}
+.surface-popup { width: min(26rem, 100vw); min-inline-size: 22rem; }
+.surface-page :is(form, section, header) { display: grid; gap: var(--space-8); }
+.surface-page h2 { margin: 0; }
+.surface-page footer, .surface-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-8); }
+.surface-page :where(input, select, textarea) { width: 100%; }
+.surface-page [data-slot="alert"]:has([data-slot="alert-description"]:empty) { display: none; }
+.surface-dashboard { max-width: 96rem; margin-inline: auto; }
+.dashboard-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: var(--space-16); }
+.dashboard-columns > * { min-width: 0; align-self: start; }
+.dashboard-events { overflow: auto; max-height: 40vh; white-space: pre-wrap; }
+.surface-page .approval { white-space: pre-wrap; }
+
+#pair-diagnostic [data-slot="collapsible-content"][data-state="closed"] { display: none; }
