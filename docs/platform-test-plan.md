@@ -5,11 +5,35 @@
 Tek aktif ürün platformu **macOS Apple Silicon (ARM64)**. Windows, Linux ve macOS Intel geliştirme/destek aşamaları, kararlaştırılan macOS kapsamı tamamlanıp **ilk kararlı tam sürüm yayımlandıktan sonra** başlayacak. Sürüm adayı veya geçen CI bu geçişi başlatmaz. Aşağıdaki eski platform matrisleri ve sonuçlar korunur; güncel destek, main entegrasyonu veya macOS release önkoşulu değildir.
 
 - Otomatik `ci.yml` terminal/runtime ve Desktop işlerini yalnız `macos-15` üzerinde çalıştırır. Her iş kurulum/testlerden önce gerçek OS, Node mimarisi, makine mimarisi, runner mimarisi ve tam Node `v22.22.2` sürümünü doğrular; OS/kernel ve image sürümünü kaydeder. Etiket değişirse doğrulama başarısız olur.
-- Unit/integration ve güvenlik regresyonlarını içeren `test:terminal`/`test:desktop`, frontend, Electron E2E, POSIX PTY, typecheck/derleme ve kurulu paket kontrolleri korunur. Hosted profil yalnız aşağıdaki altı üst testi fiziksel kabul grubuna yönlendirir; diğer native testler ve assertion'lar korunur. Varsayılan `pnpm test` filtresizdir.
+- Unit/integration ve güvenlik regresyonlarını içeren `test:terminal`/`test:desktop`, frontend, Electron E2E, POSIX PTY, typecheck/derleme ve kurulu paket kontrolleri korunur. Node hosted profili aşağıdaki altı native üst testi; Electron hosted profili aşağıdaki dört fiziksel geometri senaryosunu ayrı fiziksel kabul grubuna yönlendirir. Diğer testler ve assertion'lar korunur. Varsayılan `pnpm test` ve `pnpm test:desktop-e2e` filtresizdir.
 - Mevcut manuel `desktop.yml` varsayılan `macos-15` ARM64 kullanır; Windows, Ubuntu ve macOS Intel yalnız açık seçimle isteğe bağlı tanıdır. Manuel Windows `job-stability.yml` korunur. Yeni workflow veya zorunlu ertelenmiş platform işi yoktur.
 - Main branch API incelemesinde protection kapalı, gerekli status check listesi boştu; uzak branch ayarları değiştirilmedi. Buradaki “zorunlu CI” otomatik workflow kapsamıdır, branch protection kurulmuş olduğu iddiası değildir.
 - Önceki 21 açık bağımlılık güvenlik kaydı [ayrı kayıtta](integration-dependency-security-2026-12-03.md) korunur. Yeni audit, bağımlılık güncellemesi, Windows/Linux hata incelemesi yapılmadı. Her yeni commit için uzak CI ve fiziksel kabul ayrıca raporlanır; bu prosedür kendi başına kabul sonucu değildir.
 - **Önceki platform hizalama doğrulaması (`711baa6`):** YAML parse, otomatik/manüel hedef seçimi, doğrulamanın kurulumdan önce gelmesi ve mevcut test/paket/güvenlik adımlarının korunması PASS. Gerçek Node `v22.22.2`/macOS ARM64 üzerinde üç başlangıç kontrolü geçti; OS, CPU, Node, makine mimarisi ve runner/hedef uyuşmazlıklarını içeren 18 negatif fixture reddedildi. Bu tarihsel sonuç yeni routing değişikliğinin kabulü sayılmaz.
+
+## Fiziksel ekran geometrisi ve birleşik macOS kabulü
+
+`39cadea0e3f52fe50dcfa06095bfd863c0c4cee4` için [PR CI](https://github.com/frknaykc/dragons-agent/actions/runs/47058933461) ve [push CI](https://github.com/frknaykc/dragons-agent/actions/runs/47058925410) Electron testlerinden önce ekran önkoşulunda durdu: CoreGraphics bounds 1920×1080 iken AppKit kullanılabilir alanı 1024×681 kaldı. Testler çalışmadı; bu sonuç ürün hatası veya 29 testin başarısızlığı değildir. Hosted çözünürlük değiştirme adımı kaldırılmıştır; yeni ekran çözümü veya self-hosted runner yoktur.
+
+Hosted `DRAGONS_E2E_ENVIRONMENT=hosted pnpm test:desktop-e2e` **25 senaryoyu** çalıştırır. Manifest dosya + tam test adı ile yalnız aşağıdaki dört senaryoyu ayırır; aynı dosyalardaki komşu testleri dışlamaz. Test kaynakları/assertion'lar/timeouts değişmez. İsim silinmesi/değişmesi fail-closed hatadır. Ayrılan testler PASS veya skip diye sayılmaz; log ve CI özeti `ELECTRON_GEOMETRY_NOT_VALIDATED` sorumluluğunu belirtir.
+
+| Senaryo | Fiziksel geometri gereği |
+| --- | --- |
+| `chat-reference.spec.ts` — six chat references… | 720/1100/1680px genişliklerde tam 720px content yüksekliği |
+| `plugin-management.spec.ts` — Plugins real host… | Tam 720px native outer yüksekliği ve dialog containment |
+| `inspector.spec.ts` — reference inspector… | 1680×900 content, gerçek viewport >=1280px ve aktif inspector split |
+| `desktop.spec.ts` — local React Desktop preserves… | Geniş aktif inspector senaryosu ve sonraki dar pencere assertion'ları |
+
+Sidebar'ın 240/225 farkı yanlış iç/dış ölçümden kaynaklanmış ve önceki commit'te düzeltilmiştir; fiziksel gruba taşınmaz. Diğer iki Desktop, panel-resize ve Statistics senaryoları dahil kalan 25 test hosted kapsamındadır. Yalnız resize çağrısı olması fiziksel gruba ayırma nedeni değildir.
+
+**Nihai commit kabul komutu:** gerçek Node **22.22.2** ile `node scripts/verify-macos-acceptance.mjs /absolute/new-evidence-directory`. Dizin repo dışında ve yeni olmalıdır. Bu komut mevcut `verify-native-security.mjs` kapısını değiştirmeden çağırır; native build çıktısını kullanır, frontend'i derler ve mevcut Playwright tam suite'ini filtresiz çalıştırır. Hosted ortam değişkeni miras alınmış olsa bile `full` zorlanır. CLI filtre/shard/retry parametresi kabul edilmez. Kabul koşulları:
+
+- Başlangıç, native kabul ve Electron bitişinde aynı commit/tree, temiz çalışma ağacı; native kapının fiziksel ARM64/SIP/AMFI önkoşulları ve **36/36, 0 skip** sonucu.
+- Geometri içeren fiziksel tam-suite grubu öncesi/sonrası salt okunur `--check`: kullanılabilir alan en az **1680×900**. Bu önkoşul hosted gruba uygulanmaz; ekran ayarı değiştirilmez. Tekil testlerde mevcut gerçek pencere/viewport/aktif panel kontrolleri korunur.
+- Playwright inventory ve sonuç JSON'unda gerçek Node 22.22.2, `full` profil, aynı **29 benzersiz test**, **29 pass, 0 fail, 0 skip, 0 flaky**, her testte bir başarılı deneme. Kısmi/tekrarlı/skip veya eski commit native raporu kabul değildir.
+- Dış kanıt dizininde birleşik `report.json`, native alt raporu, ekran ölçümleri, Electron JSON/process çıktıları. Yalnız iki kapı birlikte geçtiğinde `accepted: true`; eksik önkoşul veya test hatasında nonzero ve `accepted: false`.
+
+Hosted yeşil, tam fiziksel kabulün yerini almaz. Her iki kanıt GitHub'a gönderilen **aynı nihai SHA** için incelenmeden main/release kabulü verilmez. Bu prosedür başarılı koşu iddiası değildir; gerçek SHA ve sonuç teslimatta ayrıca kaydedilir. Mevcut 21 bağımlılık güvenlik kaydı açık kalır, AMFI olayları alınamazsa bu sınır ayrıca belirtilir. Genel release, notarizasyon ve kurulu uygulama kapıları değişmez.
 
 ## Manuel Native Security Acceptance
 

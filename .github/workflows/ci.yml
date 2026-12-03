@@ -73,14 +73,15 @@ jobs:
         run: echo 'Native launch enforcement is NOT validated by hosted CI. Same-commit physical Mac acceptance via pnpm acceptance:native-security is mandatory before main integration and release.' >> "$GITHUB_STEP_SUMMARY"
       - name: Frontend unit tests
         run: pnpm test:frontend
-      - name: macOS isolated Electron frontend acceptance
+      - name: Hosted Electron regressions (not physical geometry acceptance)
+        env:
+          DRAGONS_E2E_ENVIRONMENT: hosted
+        run: pnpm test:desktop-e2e
+      - name: Record separate physical geometry acceptance requirement
+        if: always()
         shell: bash
-        # Public, session-only display mode selection; failure is an environment
-        # precondition, never a skipped test or a relaxed geometry assertion.
         run: |
-          mkdir -p test-results
-          swift scripts/prepare-electron-display.swift --configure-ci 2>&1 | tee test-results/electron-display.log
-          pnpm test:desktop-e2e
+          echo 'Electron physical geometry is NOT validated by hosted CI. Four exact scenarios are routed to physical acceptance, not passed or skipped. Same-commit clean physical ARM64 Mac acceptance via node scripts/verify-macos-acceptance.mjs must pass all 29 Electron scenarios and native security before main integration/release.' >> "$GITHUB_STEP_SUMMARY"
       - name: Preserve targeted Electron failure evidence
         if: failure()
         uses: actions/upload-artifact@v4
@@ -89,9 +90,8 @@ jobs:
           retention-days: 7
           if-no-files-found: warn
           # Playwright deletes passing-test output. Only these five isolated
-          # synthetic fixtures and the credential-free display log are uploaded.
+          # synthetic fixtures are uploaded; no screen reconfiguration is attempted.
           path: |
-            test-results/electron-display.log
             test-results/desktop/chat-reference-*/
             test-results/desktop/plugin-management-*/
             test-results/desktop/inspector-*/
