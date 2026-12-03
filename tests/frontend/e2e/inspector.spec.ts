@@ -2,6 +2,7 @@ import { test, expect, _electron as electron } from "@playwright/test";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { ElectronEnvironment } from "./electron-environment.js";
 
 test("reference inspector fits existing widths with inert populated presentation fixtures", async ({}, testInfo) => {
   const root = await mkdtemp(join(tmpdir(), "dragons-inspector-e2e-"));
@@ -9,9 +10,13 @@ test("reference inspector fits existing widths with inert populated presentation
   const env: Record<string, string> = { DRAGONS_FRONTEND_FIXTURE: root, HOME: join(root, "home"), USERPROFILE: join(root, "home") };
   for (const key of ["PATH", "TMPDIR", "TMP", "TEMP", "SystemRoot", "DISPLAY", "XAUTHORITY"]) if (process.env[key]) env[key] = process.env[key]!;
   let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let environment: ElectronEnvironment | undefined;
   try {
     application = await electron.launch({ args: [resolve("tests/fixtures/desktop-react-app.mjs")], env });
     const page = await application.firstWindow();
+    environment = new ElectronEnvironment(application, page, testInfo);
+    await environment.start();
+    await environment.resize("content", 1680, 900);
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
     await expect(page.locator("#provider option")).toHaveText(["Connect a provider in Settings…"]);
@@ -19,6 +24,7 @@ test("reference inspector fits existing widths with inert populated presentation
     await expect(page.locator("#send")).toBeEnabled();
     await page.locator("#prompt").fill("Keep this draft");
     await page.getByRole("button", { name: "Open right sidebar" }).click();
+    await environment.requireWideInspector();
     const inspector = page.locator("#workspace-inspector");
     await expect(page.locator("#files-status")).toContainText("unavailable");
     // Presentation-only fixtures: no host request, personal workspace or real-file acceptance claimed.
@@ -86,8 +92,7 @@ test("reference inspector fits existing widths with inert populated presentation
     await expect(inspector.getByRole("button", { name: "Commit changes", exact: true })).toBeDisabled();
     await expect(inspector.getByRole("button", { name: "Discard", exact: true })).toBeDisabled();
     await inspector.screenshot({ path: testInfo.outputPath("inspector-review.png") });
-    const browserWindow = await application.browserWindow(page);
-    await browserWindow.evaluate((win) => win.setSize(640, 720));
+    await environment.resize("outer", 640, 720);
     expect(await inspector.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await inspector.getByRole("tab", { name: "Files", exact: true }).click();
@@ -96,7 +101,11 @@ test("reference inspector fits existing widths with inert populated presentation
     await page.getByRole("button", { name: "Close right sidebar" }).click();
     await expect(page.locator("#prompt")).toHaveValue("Keep this draft");
     expect(errors).toEqual([]);
+  } catch (error) {
+    await environment?.failure(error);
+    throw error;
   } finally {
+    await environment?.stop();
     await application?.close();
     await rm(root, { recursive: true, force: true });
   }

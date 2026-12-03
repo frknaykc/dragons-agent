@@ -7,5 +7,6 @@ export default defineConfig({
   timeout: 45_000,
   reporter: "list",
   outputDir: "../test-results/desktop",
+  preserveOutput: "failures-only",
   use: { trace: "off", screenshot: "off", video: "off" },
 });

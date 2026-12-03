@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { contrast } from "./rendered-contrast.js";
+import { ElectronEnvironment } from "./electron-environment.js";
 
 const path = `layout/${"ConversationLayout".repeat(10)}Notes.txt`;
 const before = "Before: original layout";
@@ -37,10 +38,13 @@ test("six chat references retain their geometry, keyboard actions and historical
     DRAGONS_REAL_HOST_ENDPOINT: endpoint };
   for (const key of ["PATH", "SystemRoot", "DISPLAY", "XAUTHORITY"]) if (process.env[key]) env[key] = process.env[key]!;
   let app: ElectronApplication | undefined;
+  let environment: ElectronEnvironment | undefined;
   try {
     await Promise.all([mkdir(home), mkdir(tmp)]);
     app = await electron.launch({ args: [resolve("tests/fixtures/desktop-real-host-app.mjs"), ...(process.platform === "darwin" ? ["-AppleShowScrollBars", "Always"] : [])], env });
-    const page = await app.firstWindow(), win = await app.browserWindow(page);
+    const page = await app.firstWindow();
+    environment = new ElectronEnvironment(app, page, info);
+    await environment.start();
     const errors: string[] = [];
     page.on("pageerror", e => errors.push(e.message));
     page.on("request", req => { if (/^https?:/.test(req.url())) errors.push("Unexpected renderer network request"); });
@@ -81,7 +85,7 @@ test("six chat references retain their geometry, keyboard actions and historical
     await writeFile(file, before + "\n");
     await page.locator("#create").click();
     const resize = async (width: number) => {
-      await win.evaluate((w, width) => w.setContentSize(width, 720), width);
+      await environment!.resize("content", width, 720);
       await expect.poll(() => page.evaluate(() => [innerWidth, innerHeight]), `Requested native content ${width}×720 CSS px`).toEqual([width, 720]);
     };
     await resize(720);
@@ -295,5 +299,8 @@ test("six chat references retain their geometry, keyboard actions and historical
     expect(errors).toEqual([]);
     await writeFile(info.outputPath("contrast.json"), JSON.stringify(samples, null, 2));
     await writeFile(info.outputPath("measurements.json"), JSON.stringify(measurements, null, 2));
-  } finally { await app?.close(); await rm(root, { recursive: true, force: true }); }
+  } catch (error) {
+    await environment?.failure(error);
+    throw error;
+  } finally { await environment?.stop(); await app?.close(); await rm(root, { recursive: true, force: true }); }
 });

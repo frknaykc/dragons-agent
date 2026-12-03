@@ -74,4 +74,26 @@ jobs:
       - name: Frontend unit tests
         run: pnpm test:frontend
       - name: macOS isolated Electron frontend acceptance
-        run: pnpm test:desktop-e2e
+        shell: bash
+        # Public, session-only display mode selection; failure is an environment
+        # precondition, never a skipped test or a relaxed geometry assertion.
+        run: |
+          mkdir -p test-results
+          swift scripts/prepare-electron-display.swift --configure-ci 2>&1 | tee test-results/electron-display.log
+          pnpm test:desktop-e2e
+      - name: Preserve targeted Electron failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-e2e-failures-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: warn
+          # Playwright deletes passing-test output. Only these five isolated
+          # synthetic fixtures and the credential-free display log are uploaded.
+          path: |
+            test-results/electron-display.log
+            test-results/desktop/chat-reference-*/
+            test-results/desktop/plugin-management-*/
+            test-results/desktop/inspector-*/
+            test-results/desktop/desktop-local-React-*/
+            test-results/desktop/sidebar-metrics-*/

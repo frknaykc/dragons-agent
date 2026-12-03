@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { ElectronEnvironment, sidebarMetrics } from "./electron-environment.js";
 
 test("reference sidebar dimensions stay consistent across destinations and window sizes", async ({}, testInfo) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "dragons-sidebar-metrics-")));
@@ -16,13 +17,16 @@ test("reference sidebar dimensions stay consistent across destinations and windo
   const env: Record<string, string> = { HOME: home, USERPROFILE: home, DRAGONS_REAL_HOST_ROOT: root, DRAGONS_REAL_HOST_PROFILE: `e2e-${randomUUID()}` };
   for (const key of ["PATH", "TMPDIR", "TMP", "TEMP", "SystemRoot", "DISPLAY", "XAUTHORITY"]) if (process.env[key]) env[key] = process.env[key]!;
   let app: ElectronApplication | undefined;
+  let environment: ElectronEnvironment | undefined;
   try {
     await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("Fixture server has no port");
     env.DRAGONS_REAL_HOST_ENDPOINT = `http://127.0.0.1:${address.port}/v1`;
-    app = await electron.launch({ args: [resolve("tests/fixtures/desktop-real-host-app.mjs")], env });
+    app = await electron.launch({ args: [resolve("tests/fixtures/desktop-real-host-app.mjs"), ...(process.platform === "darwin" ? ["-AppleShowScrollBars", "Always"] : [])], env });
     const page = await app.firstWindow();
+    environment = new ElectronEnvironment(app, page, testInfo);
+    await environment.start();
     const errors: string[] = []; page.on("pageerror", (error) => errors.push(error.message));
     await page.locator("#create").click();
     await expect(page.locator("#send")).toBeEnabled();
@@ -40,7 +44,14 @@ test("reference sidebar dimensions stay consistent across destinations and windo
     await expect(sidebar.locator(".session-open strong").first()).toHaveText(longTitle);
     const checkSidebar = async (element: Locator, width = 240) => {
       await expect(element).toBeVisible();
-      await expect.poll(() => element.evaluate(node => node.clientWidth)).toBe(width);
+      await environment!.record("sidebar-measurement", await sidebarMetrics(element));
+      // Use the integer outer-box API, like clientWidth but including borders/scrollbars.
+      // DOMRect retains fractional panel allocation (e.g. 239.9921875); log it without
+      // inventing a tolerance or comparing it to the old integer-width contract.
+      await expect.poll(async () => (await sidebarMetrics(element)).offsetWidth).toBe(width);
+      const metrics = await sidebarMetrics(element);
+      expect(metrics.offsetWidth).toBe(width);
+      expect(metrics.clientWidth + metrics.borderLeft + metrics.borderRight + metrics.scrollbarWidth).toBe(width);
       for (const side of ["top", "right", "bottom", "left"]) await expect(element).toHaveCSS(`padding-${side}`, "12px");
       expect(await element.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
     };
@@ -88,16 +99,20 @@ test("reference sidebar dimensions stay consistent across destinations and windo
     // Resizing and reset preserve explicit user control rather than forcing 240px.
     const handle = page.getByRole("separator", { name: "Resize sidebar" });
     await handle.focus(); await page.keyboard.press("ArrowRight");
-    await expect.poll(() => sidebar.evaluate(element => element.clientWidth)).toBeGreaterThan(240);
+    await expect.poll(async () => (await sidebarMetrics(sidebar)).offsetWidth).toBeGreaterThan(240);
     await handle.dblclick(); await checkSidebar(sidebar);
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setSize(1050, 680));
+    await environment.resize("outer", 1050, 680);
     await checkSidebar(sidebar);
     expect(await page.locator(".sidebar-destinations").evaluate((el) => el.getBoundingClientRect().bottom <= innerHeight)).toBe(true);
     await page.getByRole("link", { name: "Settings", exact: true }).click();
     await checkSidebar(settings);
     expect(await page.locator(".settings-page").evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
     expect(errors).toEqual([]);
+  } catch (error) {
+    await environment?.failure(error);
+    throw error;
   } finally {
+    await environment?.stop();
     await app?.close();
     server.closeAllConnections();
     await new Promise<void>((done) => server.close(() => done()));

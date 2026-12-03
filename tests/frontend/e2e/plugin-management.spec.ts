@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import type { PluginManagementResult } from "../../../src/plugin-management-contracts.js";
+import { ElectronEnvironment } from "./electron-environment.js";
 
 type Inspection = Extract<PluginManagementResult, { action: "show" }>;
 type ProviderRequest = { tools?: Array<{ function: { name: string } }>; messages: Array<{ role: string; content?: unknown }> };
@@ -42,6 +43,7 @@ test("Plugins real host: CLI/Desktop pins, EXECUTE consent, update, restart, sta
     } catch (error) { errors.push(String(error)); response.writeHead(500); response.end(); }
   });
   let app: Awaited<ReturnType<typeof electron.launch>> | undefined; let page!: Page;
+  let environment: ElectronEnvironment | undefined;
   try {
     await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
     const address = server.address(); if (!address || typeof address === "string") throw Error("Missing port");
@@ -61,6 +63,8 @@ test("Plugins real host: CLI/Desktop pins, EXECUTE consent, update, restart, sta
     const saved = async () => { const dir = join(profileRoot, "sessions"); const names = (await readdir(dir)).filter((name) => name.endsWith(".json")); expect(names).toHaveLength(1); return JSON.parse(await readFile(join(dir, names[0]!), "utf8")) as { id: string }; };
     const launch = async (session?: string) => {
       app = await electron.launch({ args: [resolve("tests/fixtures/desktop-real-host-app.mjs")], env }); page = await app.firstWindow();
+      if (environment) await environment.restart(app, page);
+      else { environment = new ElectronEnvironment(app, page, testInfo); await environment.start(); }
       page.on("pageerror", (error) => errors.push(error.message)); page.on("request", (request) => { if (/^https?:/.test(request.url())) errors.push(`Renderer network: ${request.url()}`); });
       await expect(page.locator("#create")).toBeEnabled();
       await page.evaluate(() => { const node = document.getElementById("error")!; const errors: string[] = []; (globalThis as unknown as { pluginErrors: string[] }).pluginErrors = errors; new MutationObserver(() => { if (node.textContent) errors.push(node.textContent); }).observe(node, { childList: true, characterData: true, subtree: true }); });
@@ -106,7 +110,7 @@ test("Plugins real host: CLI/Desktop pins, EXECUTE consent, update, restart, sta
     const allowed = await send("greet-allow", "allow"); expect(JSON.stringify(allowed[0]!.messages.at(-1))).toContain("Hello, Ada!");
     await plugins(); await inspect("1.1.0");
     for (const [width, height] of [[640, 480], [960, 720], [1440, 900]]) {
-      await app!.browserWindow(page).then((win) => win.evaluate((window, size) => window.setSize(size[0]!, size[1]!), [width!, height!]));
+      await environment!.resize("outer", width!, height!);
       expect(await app!.browserWindow(page).then((win) => win.evaluate((window) => window.getSize()))).toEqual([width, height]);
       await page.getByRole("button", { name: "Update plugin", exact: true }).click(); const dialog = page.getByRole("dialog", { name: "Confirm update", exact: true });
       const cancel = dialog.getByRole("button", { name: "Cancel", exact: true }); const confirm = dialog.getByRole("button", { name: "Confirm update", exact: true });
@@ -140,7 +144,7 @@ test("Plugins real host: CLI/Desktop pins, EXECUTE consent, update, restart, sta
     await expect.poll(async () => JSON.parse(await readFile(profileConfig, "utf8")).desktop?.appearance?.customization?.layout?.preset).toBe("default");
     await layout.getByRole("button", { name: "Done", exact: true }).click();
     await plugins(); await inspect("1.1.0"); await mutate("Enable"); expect((await state()).enabled).toEqual([pin11]); const session = (await saved()).id;
-    await clean("plugin-before-restart"); await app!.close(); app = undefined; await launch(session);
+    await clean("plugin-before-restart"); await environment!.stop(true); await app!.close(); app = undefined; await launch(session);
     expect(toolNames((await send("inspect-restarted"))[0]!)).toContain("plugin_hello_greet"); expect((await state()).enabled).toEqual([pin11]);
     await plugins(); await inspect("1.1.0"); await page.getByRole("button", { name: "Disable plugin", exact: true }).click();
     const oldGeneration = (await state()).revision; expect(await mutateCli("disable", "1.1.0")).toContain("disable committed"); expect((await state()).revision).not.toBe(oldGeneration);
@@ -160,8 +164,9 @@ test("Plugins real host: CLI/Desktop pins, EXECUTE consent, update, restart, sta
     await plugins(); await inspect(); await mutate("Install"); expect((await show()).entry.installed).toEqual({ state: "installed_unchanged", revision: pin1 }); await inspect(); await mutate("Remove"); expect((await show()).entry.installed).toEqual({ state: "not_installed" });
     expect(requests).toHaveLength(19); expect(errors).toEqual([]); await clean("plugin-after-restart");
   } catch (error) {
+    await environment?.failure(error);
     await testInfo.attach("plugin-provider-diagnostic", { body: JSON.stringify(requests.map((input) => ({ tools: input.tools?.map((tool) => tool.function.name), last: input.messages.at(-1) })), null, 2), contentType: "application/json" });
     if (app) { const page = await app.firstWindow(); await page.screenshot({ path: testInfo.outputPath("plugins-failure.png") }).catch(() => {}); }
     throw error;
-  } finally { await app?.close(); server.closeAllConnections(); await new Promise<void>((done) => server.close(() => done())); await rm(root, { recursive: true, force: true }); }
+  } finally { await environment?.stop(); await app?.close(); server.closeAllConnections(); await new Promise<void>((done) => server.close(() => done())); await rm(root, { recursive: true, force: true }); }
 });

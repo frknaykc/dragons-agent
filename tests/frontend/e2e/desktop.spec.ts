@@ -2,6 +2,7 @@ import { test, expect, _electron as electron } from "@playwright/test";
 import { mkdtemp, mkdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { ElectronEnvironment } from "./electron-environment.js";
 
 test("empty conversation wordmark stays centered and sharp across window sizes", async ({}, testInfo) => {
   const root = await mkdtemp(join(tmpdir(), "dragons-wordmark-e2e-"));
@@ -136,9 +137,12 @@ test("local React Desktop preserves routing, session, inert stream, deny/allow, 
     if (process.env[key]) env[key] = process.env[key]!;
   }
   let application: Awaited<ReturnType<typeof electron.launch>> | undefined;
+  let environment: ElectronEnvironment | undefined;
   try {
     application = await electron.launch({ args: [resolve("tests/fixtures/desktop-react-app.mjs")], env });
     const page = await application.firstWindow();
+    environment = new ElectronEnvironment(application, page, testInfo);
+    await environment.start();
     const bounds = await application.browserWindow(page).then((window) => window.evaluate((win) => win.getBounds()));
     const area = await application.evaluate(({ screen }) => screen.getPrimaryDisplay().workAreaSize);
     expect(bounds.width).toBe(Math.min(1680, area.width));
@@ -374,7 +378,9 @@ test("local React Desktop preserves routing, session, inert stream, deny/allow, 
     await expect(page.getByRole("heading", { name: "Conversation", exact: true })).toHaveCount(0);
     await expect(page.locator(".session-settings")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Open right sidebar" })).toHaveAttribute("aria-expanded", "false");
+    await environment.resize("content", 1680, 900);
     await page.getByRole("button", { name: "Open right sidebar" }).click();
+    await environment.requireWideInspector();
     const rightTabs = page.getByRole("tablist", { name: "Right sidebar" });
     await expect(page.locator("#files-pane")).toBeVisible();
     await expect(page.locator("#composer")).toBeVisible();
@@ -515,7 +521,7 @@ test("local React Desktop preserves routing, session, inert stream, deny/allow, 
     await library.getByRole("button", { name: "Clear filters" }).click();
     await rail.getByRole("button", { name: "Home", exact: true }).click();
     await page.locator("#prompt").fill("");
-    await application.browserWindow(page).then((window) => window.evaluate((win) => win.setSize(860, 640)));
+    await environment.resize("outer", 860, 640);
     await expect(sidebar).toBeHidden();
     await page.getByRole("button", { name: "Toggle sidebar" }).click();
     await expect(sidebar).toBeVisible();
@@ -532,7 +538,7 @@ test("local React Desktop preserves routing, session, inert stream, deny/allow, 
     const previousSessionId = await page.locator("#resume-id").inputValue();
     await page.locator("#prompt").press(newSessionKey);
     await expect(page.locator("#resume-id")).not.toHaveValue(previousSessionId);
-    await application.browserWindow(page).then((window) => window.evaluate((win) => win.setSize(640, 480)));
+    await environment.resize("outer", 640, 480);
     await expect(page.locator("#composer")).toBeVisible();
     const minimum = await page.locator("#composer").boundingBox();
     expect(minimum!.y + minimum!.height).toBeLessThanOrEqual(await page.evaluate(() => innerHeight));
@@ -553,7 +559,11 @@ test("local React Desktop preserves routing, session, inert stream, deny/allow, 
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.screenshot({ path: testInfo.outputPath("desktop-settings-minimum.png") });
     expect(errors).toEqual([]);
+  } catch (error) {
+    await environment?.failure(error);
+    throw error;
   } finally {
+    await environment?.stop();
     await application?.close();
     await rm(root, { recursive: true, force: true });
   }

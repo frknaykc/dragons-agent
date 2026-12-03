@@ -127,6 +127,10 @@ Run from the repository root with Node.js matching `^22.22.2 || ^24.15.0 || >=26
 
 The E2E fixture uses a fresh isolated directory, a fake provider and the real preload/host/runtime. It covers navigation with draft/session continuity, inert streamed output, denied and allowed writes, cancellation and session resume. No personal profile, provider credentials, browser installation or Xcode installation is required. Playwright browser downloads are not used. Existing native smoke tests remain separate from installed-app acceptance.
 
+The five geometry-sensitive E2E fixtures record requested/actual window sizes, display bounds/work area/scale, renderer viewport and inspector activation. CI prepares a work area of at least 1680×900 points using public CoreGraphics display modes scoped to the ephemeral macOS ARM64 runner session; unsupported modes or actual sizes fail with `ELECTRON_ENVIRONMENT_PRECONDITION`, not a skipped test. `swift scripts/prepare-electron-display.swift --check` is an optional read-only local check; `--configure-ci` refuses local use. Product window defaults, 720px expectations and the 1280px inspector breakpoint are unchanged. Sidebar assertions use integer outer `offsetWidth`, with fractional DOMRect, client width, borders and scrollbar width recorded separately.
+
+On CI failure, the display log and only the five isolated fixtures' failure output (geometry JSON, failure log, screenshots, trace and error context) are retained for seven days as an Actions artifact. Passing-test output is removed. Traces exclude source collection; no real profile, credential store, process environment or whole-desktop capture is collected.
+
 ## Acceptance limits
 
 See `../ROADMAP.md` for dated results. Unit tests, isolated Electron E2E, package allowlist tests and local smoke results are separate evidence. They do not establish installed-app usability, live-provider parity, signing/notarization, Windows/Linux current acceptance or release readiness. Heavy-library feature integrations and further pane migration remain separate work.
