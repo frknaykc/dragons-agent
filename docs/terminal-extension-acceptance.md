@@ -59,3 +59,18 @@ Tam gate'in tek hatası önceden açık Desktop/Web R01: `dashboard MCP status i
 - CT01 `AGENTS.md` yazma engeli korunur; dosya değiştirilmedi ve engellenen işlem yeniden denenmedi.
 - Desktop/Web R01, CT06 kapsamında açık kalır. Ortak runtime/güvenlik/paket hatası olsaydı terminal kabulünün de engeli olurdu; mevcut tek tam-test hatası Web Dashboard testidir.
 - Commit, push, tag, sürüm artışı veya yayın yapılmadı.
+
+## Yerel TUI — öğrenme onayı (2026-11-27)
+
+`/skills learning enable` onayı açıkken terminal beş satıra küçültüldü. Yalnız boyut uyarısı görünürken girilen `yes` yok sayıldı. Terminal büyütüldüğünde onay yeniden göründü; boş Enter isteği iptal etti. Profil izni oluşmadı, sağlayıcı çağrılmadı. `tests/cli/skill-learning.test.ts` ile ilgili TUI, Skills Hub ve Plugins testleri izole profilde **23/23** geçti. Bu kontrol yukarıdaki tarihsel CT04 kabulünden ayrıdır.
+
+25×9 terminalde arşiv önizlemesi hazırlanırken `Tab` ile etkinlik paneline geçildi. Onay açıldığında TUI belgeyi içeren konuşma paneline döndü. Test, `PgUp` ile ekrana çizilen satırlardan özgün `SKILL.md` metnini eksiksiz elde etti (Unicode, terminal kontrol karakteri, sekme, CRLF ve sondaki boşluklar dahil). Dosya ayrı `yes` onayına kadar yerinde kaldı; arşivdeki kopya kaynakla aynıydı. Kullanım kaydı değişmedi. Güncel CLI/TUI, Skills Hub ve Plugins testleri: **26/26**.
+
+## Yerel skill yazarlığı — macOS arm64 (2026-11-27)
+
+`dragons skills validate/create/edit/archive/delete` komutları açık `user` veya `project` kapsamı ister. Önizleme yazmaz ve stdin beklemez. Kaydetme taslağın SHA-256 değerine, düzenleme ayrıca kurulu revizyona bağlıdır. Arşivleme ve silme kurulu revizyonla birlikte `--confirm` gerektirir. Bunlar bağımsız CLI komutlarıdır; TUI sohbetine yeni bir düzenleyici eklenmedi.
+
+| Kontrol | Sonuç |
+|---|---|
+| `tests/cli/skill-authoring.test.ts` | **9/9**: gerçek CLI, açık stdin ile çıkış, bayt sınırı, gizli değerlerin gösterilmemesi, bağlantı/FIFO/yabancı dosya reddi, Hub ile eşzamanlı düzenleme, arşiv sonrası seçimin çözümlenmemesi. |
+| `tests/frontend/e2e/extension-management.spec.ts` | **2/2**: CLI–Desktop Hub yaşam döngüsü ve kullanıcı taslağını önizleme, vazgeçme, kaydetme ve ayrı oturum seçimi. Gerçek Electron, geçici profil/çalışma alanı; kurulu uygulama veya canlı sağlayıcı kabulü değil. |

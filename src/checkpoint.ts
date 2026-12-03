@@ -4,8 +4,10 @@ import { createHash, randomUUID } from "node:crypto";
 import type { AgentModel } from "./agent.js";
 import type { AgentTool, ToolResult } from "./tools.js";
 import { RuntimeTextRedactor } from "./runtime-redaction.js";
-import { CheckpointStructuralFs, StructuralMutationFailure, reverseStructural, type StructuralSnapshot, type StructuralReceipt } from "./checkpoint-structural-fs.js";
+import { CheckpointStructuralFs, StructuralCaptureLimitError, StructuralMutationFailure, reverseStructural, type StructuralSnapshot, type StructuralReceipt } from "./checkpoint-structural-fs.js";
 import { safeCheckpointIoAvailable } from "./checkpoint-win32.js";
+import { binaryImage, projectCheckpointOperation, type OperationChanges } from "./checkpoint-operation-patch.js";
+import { CHAT_OPERATION_MAX_RETAINED_BYTES, type ChatPatchUnavailableReason } from "./chat-presentation-contracts.js";
 
 // 256 KiB per image; at most 2 MiB per admitted batch and retained history.
 // Capture can coexist with history (4 MiB image payload total), plus one
@@ -32,7 +34,10 @@ function mutationFailureOutput(error: unknown, fallback: string): string {
   return `${message} Uncertain changed paths: ${JSON.stringify(paths)} (at most 32 paths, 512 characters per path).`;
 }
 type Entry = { path: string; before: Image; after: Image; snapshot?: StructuralSnapshot; receipt?: StructuralReceipt };
-type Checkpoint = { id: string; entries: Entry[] };
+type Checkpoint = { id: string; entries: Entry[]; projection?: OperationChanges };
+class CaptureFailure extends Error {
+  constructor(message: string, readonly reason: ChatPatchUnavailableReason) { super(message); }
+}
 export type CaptureEligibility =
   | { kind: "covered" }
   | { kind: "unsupported"; reason: "structural" | "nested" | "platform" }
@@ -73,6 +78,30 @@ export function sensitiveContext(path: string, bytes: Buffer | null): boolean {
  */
 export class SessionCheckpoints {
   #items: Checkpoint[] = [];
+  // Result identity is private provenance: copying/forging prose or fields grants
+  // nothing. Values retain only small labels, never images or public patch copies.
+  readonly #operationResults = new WeakMap<ToolResult, { checkpointId: string } | { reason: ChatPatchUnavailableReason }>();
+  operationChanges(result: ToolResult, missingReason: "restart" | "unavailable" = "restart"): OperationChanges {
+    const evidence = this.#operationResults.get(result);
+    if (!evidence) return { state: "unavailable", reason: missingReason };
+    if ("reason" in evidence) return { state: "unavailable", reason: evidence.reason };
+    const projection = this.#items.find(item => item.id === evidence.checkpointId)?.projection;
+    return projection ? structuredClone(projection) : { state: "unavailable", reason: "evicted" };
+  }
+  #operationResult(result: ToolResult, checkpoint?: Checkpoint, uncertainPaths = false, error?: unknown): ToolResult {
+    if (checkpoint?.entries.length) {
+      // Presentation must not change the success/failure of a completed mutation.
+      try { checkpoint.projection = projectCheckpointOperation(checkpoint.entries, uncertainPaths, sensitiveContext); }
+      catch { checkpoint.projection = { state: "unavailable", reason: "unavailable" }; }
+      this.#operationResults.set(result, { checkpointId: checkpoint.id });
+      let bytes = this.#items.reduce((sum, item) => sum + (item.projection ? Buffer.byteLength(JSON.stringify(item.projection)) : 0), 0);
+      for (const item of this.#items) {
+        if (bytes <= CHAT_OPERATION_MAX_RETAINED_BYTES) break;
+        if (item.projection) { bytes -= Buffer.byteLength(JSON.stringify(item.projection)); delete item.projection; }
+      }
+    } else this.#operationResults.set(result, { reason: error instanceof CaptureFailure ? error.reason : error instanceof StructuralCaptureLimitError ? "oversized" : "unavailable" });
+    return result;
+  }
   #next = 1;
   readonly #namespace = randomUUID();
   #busy = false;
@@ -212,14 +241,14 @@ export class SessionCheckpoints {
       // Admission precedes allocation and all writes: a successful checkpoint
       // must fit by itself, rather than immediately evicting its own recovery.
       const length = mutation.content === null ? 0 : Buffer.byteLength(mutation.content);
-      if (length > MAX_FILE) throw new Error("Checkpoint file limit exceeded (256 KiB).");
-      if (length > remaining) throw new Error("Checkpoint aggregate batch image limit exceeded (2 MiB).");
+      if (length > MAX_FILE) throw new CaptureFailure("Checkpoint file limit exceeded (256 KiB).", "oversized");
+      if (length > remaining) throw new CaptureFailure("Checkpoint aggregate batch image limit exceeded (2 MiB).", "oversized");
       remaining -= length;
       const snapshot = safeCheckpointIoAvailable ? this.#backend().capture(mutation.path, remaining) : undefined;
       const before = snapshot?.image ?? this.#read(mutation.path, remaining);
       remaining -= before.bytes?.length ?? 0;
       const bytes = mutation.content === null ? null : Buffer.from(mutation.content);
-      if (sensitiveContext(mutation.path, before.bytes) || sensitiveContext(mutation.path, bytes)) throw new Error("Checkpoint excludes credential paths, sensitive content and binary files; write refused.");
+      if (sensitiveContext(mutation.path, before.bytes) || sensitiveContext(mutation.path, bytes)) throw new CaptureFailure("Checkpoint excludes credential paths, sensitive content and binary files; write refused.", binaryImage(before.bytes) || binaryImage(bytes) ? "binary" : "sensitive");
       if (mutation.expected !== undefined && (before.bytes === null ? null : before.bytes.toString("utf8")) !== mutation.expected) throw new Error("Checkpoint conflict: patch/edit source changed.");
       return { path: mutation.path, snapshot, before, after: { ...before, bytes, mode: bytes === null ? 0 : before.mode || 0o600 } };
     });
@@ -236,7 +265,7 @@ export class SessionCheckpoints {
       if (!safeCheckpointIoAvailable) return { kind: "unsupported", reason: "platform" };
       return { kind: "covered" };
     } catch (error) {
-      return { kind: "rejected", result: { ok: false, output: error instanceof Error ? error.message : "Checkpoint inspection failed." } };
+      return { kind: "rejected", result: this.#operationResult({ ok: false, output: error instanceof Error ? error.message : "Checkpoint inspection failed." }, undefined, false, error) };
     }
   }
   mutate(mutations: FileMutation[]): ToolResult {
@@ -259,18 +288,18 @@ export class SessionCheckpoints {
         if (error instanceof StructuralMutationFailure) {
           checkpoint.entries = error.completed.map((receipt) => ({ path: receipt.before.path, before: receipt.before.image, after: receipt.after.image, receipt }));
           const changedPaths = [...error.completed.map((receipt) => receipt.after.path), ...error.uncertainPaths];
-          return { ok: false, output: `${error.message} Completed changes retained in ${checkpoint.id}; uncertain paths: ${safeJson(error.uncertainPaths)}. Inspect before retrying.`, changedPaths };
+          return this.#operationResult({ ok: false, output: `${error.message} Completed changes retained in ${checkpoint.id}; uncertain paths: ${safeJson(error.uncertainPaths)}. Inspect before retrying.`, changedPaths }, checkpoint, true);
         }
         // Never adopt a fresh pathname read as our postimage: it may belong
         // entirely to an external writer. Uncertain effects are inspection-only.
-        return { ok: false, output: mutationFailureOutput(error, "Checkpoint mutation failed."),
-          changedPaths: error instanceof MutationFailure ? error.changedPaths : [] };
+        return this.#operationResult({ ok: false, output: mutationFailureOutput(error, "Checkpoint mutation failed."),
+          changedPaths: error instanceof MutationFailure ? error.changedPaths : [] }, undefined, false, error);
       } finally {
         if (!checkpoint.entries.length) this.#items.pop();
         while (this.#items.length > MAX_CHECKPOINTS || this.#size() > MAX_BYTES) this.#items.shift();
       }
-      return { ok: true, output: `Checkpoint ${checkpoint.id}: ${entries.length} file(s) changed (session memory only).`, changedPaths: entries.map((entry) => entry.path) };
-    } catch (error) { return { ok: false, output: error instanceof Error ? error.message : "Checkpoint mutation failed." }; }
+      return this.#operationResult({ ok: true, output: `Checkpoint ${checkpoint.id}: ${entries.length} file(s) changed (session memory only).`, changedPaths: entries.map((entry) => entry.path) }, checkpoint);
+    } catch (error) { return this.#operationResult({ ok: false, output: error instanceof Error ? error.message : "Checkpoint mutation failed." }, undefined, false, error); }
     finally { this.#busy = false; }
   }
   #size(): number { return this.#items.reduce((sum, item) => sum + item.entries.reduce((n, entry) => n + (entry.before.bytes?.length ?? 0) + (entry.after.bytes?.length ?? 0), 0), 0); }

@@ -57,14 +57,21 @@ function safeJson(value: unknown, maxBytes: number): unknown {
 export function validatePluginManifest(value: unknown): PluginManifest {
   const data = safeJson(value, MAX_MANIFEST_BYTES);
   if (!plainObject(data) || Object.keys(data).sort().join(",") !== "apiVersion,capabilities,id,name,version"
-    || data.apiVersion !== 1 || !PLUGIN_ID.test(data.id as string) || !VERSION.test(data.version as string)
+    || data.apiVersion !== 1 || typeof data.id !== "string" || !PLUGIN_ID.test(data.id)
+    || typeof data.version !== "string" || !VERSION.test(data.version)
     || typeof data.name !== "string" || data.name.length < 1 || data.name.length > 128
     || /[\x00-\x1f\x7f]/.test(data.name)
     || !Array.isArray(data.capabilities) || data.capabilities.length !== 1 || data.capabilities[0] !== "tools") {
     throw new Error("Invalid or unsupported plugin manifest.");
   }
-  return Object.freeze({ apiVersion: 1, id: data.id as string, version: data.version as string,
-    name: data.name as string, capabilities: Object.freeze(["tools"] as const) });
+  return Object.freeze({ apiVersion: 1, id: data.id, version: data.version,
+    name: data.name, capabilities: Object.freeze(["tools"] as const) });
+}
+
+export function decodePluginManifest(bytes: Uint8Array): PluginManifest {
+  if (bytes.byteLength > MAX_MANIFEST_BYTES) throw new Error("Plugin manifest is too large.");
+  const json = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  return validatePluginManifest(JSON.parse(json) as unknown);
 }
 
 /** Only immediate real directories/files in the host-owned root are eligible. No symlink traversal. */
@@ -85,7 +92,7 @@ export async function readPluginManifest(root: string, id: string): Promise<Plug
     const content = Buffer.alloc(MAX_MANIFEST_BYTES + 1);
     const { bytesRead } = await handle.read(content, 0, content.length, 0);
     if (bytesRead > MAX_MANIFEST_BYTES) throw new Error("Plugin manifest is too large.");
-    manifest = validatePluginManifest(JSON.parse(content.subarray(0, bytesRead).toString("utf8")) as unknown);
+    manifest = decodePluginManifest(content.subarray(0, bytesRead));
   } finally {
     await handle.close();
   }
@@ -118,10 +125,12 @@ function boundedResult(value: ToolResult): ToolResult {
   if (!value || typeof value.ok !== "boolean" || typeof value.output !== "string") {
     return { ok: false, output: "Plugin returned an invalid result." };
   }
-  const bytes = Buffer.from(value.output, "utf8");
-  if (bytes.length <= MAX_PLUGIN_OUTPUT_BYTES) return { ok: value.ok, output: value.output };
+  if (Buffer.byteLength(value.output) <= MAX_PLUGIN_OUTPUT_BYTES) return { ok: value.ok, output: value.output };
   const marker = "\n[plugin output truncated]";
-  return { ok: value.ok, output: `${bytes.subarray(0, MAX_PLUGIN_OUTPUT_BYTES - Buffer.byteLength(marker)).toString("utf8")}${marker}` };
+  const prefix = Buffer.alloc(MAX_PLUGIN_OUTPUT_BYTES - Buffer.byteLength(marker));
+  // Buffer.write never writes a partial UTF-8 character.
+  const written = prefix.write(value.output, "utf8");
+  return { ok: value.ok, output: prefix.toString("utf8", 0, written) + marker };
 }
 
 /** Explicit trusted registration; every plugin tool is EXECUTE regardless of its declared operation. */
@@ -150,7 +159,7 @@ export class PluginRegistry {
       catch { throw new Error(`Plugin ${id} factory failed.`); }
       if (!Array.isArray(provided) || provided.length > MAX_TOOLS) throw new Error("Plugin factory returned too many tools.");
       for (const tool of provided) {
-        if (!tool || !TOOL_ID.test(tool.name) || typeof tool.description !== "string"
+        if (!tool || typeof tool.name !== "string" || !TOOL_ID.test(tool.name) || typeof tool.description !== "string"
           || tool.description.length < 1 || tool.description.length > 512 || /[\x00-\x1f\x7f]/.test(tool.description)
           || typeof tool.execute !== "function") throw new Error("Invalid plugin tool.");
         const name = `plugin_${id.replaceAll("-", "_")}_${tool.name}`;
@@ -159,6 +168,7 @@ export class PluginRegistry {
         const schema = safeJson(tool.inputSchema, MAX_SCHEMA_BYTES);
         if (!plainObject(schema) || schema.type !== "object") throw new Error("Plugin tool requires an object input schema.");
         tools.push({ name, description: tool.description, operation: "EXECUTE", inputSchema: schema as ToolInputSchema,
+          ...(tool.approvalMode === "per_call" ? { approvalMode: "per_call" } : {}),
           execute: async (input, options) => {
             try { return boundedResult(await tool.execute(input, options)); }
             catch { return { ok: false, output: "Plugin tool failed." }; }

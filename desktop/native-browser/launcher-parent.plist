@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>signing-identifier</key><string>com.apple.xpc.launchd</string>
+  <key>validation-category</key><integer>1</integer>
+</dict></plist>

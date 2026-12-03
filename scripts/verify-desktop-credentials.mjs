@@ -69,6 +69,14 @@ async function main() {
   assert.equal(process.argv.length, 4, 'Usage: node scripts/verify-desktop-credentials.mjs <packaged-executable> <app.asar>');
   const executable = resolve(process.argv[2]);
   const archive = resolve(process.argv[3]);
+  if (process.platform === 'darwin' && process.arch === 'arm64') {
+    setupStage = 'signed-package';
+    const app = resolve(executable, '../../..');
+    assert.equal(executable, join(app, 'Contents/MacOS/Dragons Agent'));
+    assert.equal(archive, join(app, 'Contents/Resources/app.asar'));
+    const { auditMacDesktopBoundary } = await import('./verify-desktop-mac-boundary.mjs');
+    await auditMacDesktopBoundary(app);
+  }
   const root = await mkdtemp(join(tmpdir(), 'dragons-packaged-credentials-'));
   try {
     const home = join(root, 'home');

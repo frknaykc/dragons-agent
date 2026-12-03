@@ -40,11 +40,13 @@ test("TUI auth selects explicit/session/default providers and exposes only sanit
       async load() { loaded.push(provider); if (fail) throw new Error("PRIVATE-key"); return provider === "gemini" ? "PRIVATE-key" : undefined; },
       async save() {}, async remove() {},
     })),
-    auth: { async login() {}, async logout() {}, async status() { chatgpt++; return { authenticated: true, storage: "PRIVATE-path" }; } },
+    auth: { async login() { assert.fail("status must not initiate login"); }, async logout() {}, async status() { chatgpt++; return { authenticated: true, expiresAt: "2000-01-01T00:00:00.000Z", storage: "PRIVATE-path" }; } },
   });
   const notices: string[] = [];
   await local.execute("/auth", { notice: (text) => notices.push(text), signal: new AbortController().signal });
   assert.equal(chatgpt, 1);
+  assert.match(notices.at(-1)!, /stored sign-in found/);
+  assert.match(notices.at(-1)!, /Provider access has not been checked/);
   const controller = new TuiController(runtime, undefined, local);
   t.after(() => controller.close()); await controller.initialize();
   // The fixture provider is unknown to auth: never silently fall back to ChatGPT.
@@ -415,6 +417,7 @@ test("TUI runtime command batch uses facade operations and fresh model sessions"
   await controller.submit("/tasks cancel task-1"); assert.equal(cancelled, "task-1");
   assert.equal((await store.load(controller.state.session!.id))!.messages.length, 0);
   await controller.submit("/clear"); assert.equal(controller.state.messages.length, 1);
+  assert.match(controller.state.messages[0]!.text, /saved conversation is unchanged.*snapshot advisory remains.*every model request/);
   await controller.submit("/quit"); assert.equal(controller.exitRequested, true);
 });
 

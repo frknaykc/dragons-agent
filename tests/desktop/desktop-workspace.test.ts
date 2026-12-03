@@ -1,9 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtemp, rm, writeFile, realpath } from "node:fs/promises";
+import { mkdtemp, rm, writeFile, realpath, symlink, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { parseTrustedDesktopWorkspaceArg, selectDesktopWorkspace } from "../../dist/desktop/workspace.js";
+import { createDefaultDesktopWorkspace, parseTrustedDesktopWorkspaceArg, selectDesktopWorkspace } from "../../dist/desktop/workspace.js";
+
+test("ordinary Desktop launch creates and reuses an isolated application workspace", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "dragons-default-workspace-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const expected = join(await realpath(root), "workspace");
+  assert.equal(await createDefaultDesktopWorkspace(root), expected);
+  await writeFile(join(expected, "note.txt"), "keep");
+  assert.equal(await createDefaultDesktopWorkspace(root), expected);
+  assert.equal(await realpath(expected), expected);
+});
+
+test("default workspace refuses a symlink or existing non-directory", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "dragons-default-workspace-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "elsewhere"));
+  await symlink(join(root, "elsewhere"), join(root, "workspace"));
+  await assert.rejects(createDefaultDesktopWorkspace(root));
+  await rm(join(root, "workspace"));
+  await writeFile(join(root, "workspace"), "not a directory");
+  await assert.rejects(createDefaultDesktopWorkspace(root));
+});
 
 test("M77 packaged workspace requires native selection and never falls back to launch cwd", async () => {
   let selected = 0;

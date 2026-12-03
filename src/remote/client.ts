@@ -1,5 +1,6 @@
 import type { DesktopBridgeReply, DesktopCommand } from "../desktop/bridge.js";
 import type { RuntimeEvent } from "../runtime.js";
+import { isRemoteEventType } from "./event-types.js";
 
 export type RemoteClientOptions = {
   url: string;
@@ -8,7 +9,6 @@ export type RemoteClientOptions = {
   onEvent: (event: RuntimeEvent) => void;
 };
 
-const eventTypes = new Set(["run_started", "assistant_delta", "tool_activity", "approval_requested", "memory_suggestion", "event_stream_truncated", "run_completed", "run_failed", "run_cancelled"]);
 
 /** Browser-compatible fetch/SSE client. No automatic replay of effectful commands. */
 export class RemoteClient {
@@ -119,7 +119,7 @@ export class RemoteClient {
           const line = frame.split("\n").find((part) => part.startsWith("data:"));
           if (!line) continue;
           const event: unknown = JSON.parse(line.slice(5).trimStart());
-          if (!event || typeof event !== "object" || !("type" in event) || typeof event.type !== "string" || !eventTypes.has(event.type)
+          if (!event || typeof event !== "object" || !("type" in event) || typeof event.type !== "string" || !isRemoteEventType(event.type)
             || !("runId" in event) || typeof event.runId !== "string" || !("sessionId" in event) || typeof event.sessionId !== "string") throw new Error("Malformed remote event.");
           this.#onEvent(event as RuntimeEvent);
         }

@@ -1,3 +1,4 @@
+import { controllerScreen } from "../fixtures/controller-screen.js";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { readFile } from "node:fs/promises";
@@ -23,6 +24,7 @@ test("desktop close destroys the polling renderer before removing IPC, without a
   const context = vm.createContext({ DesktopBridge, DesktopUpdateController, page,
     asset: (name: string) => new URL(name, page), fileURLToPath: () => "/fixture/preload.cjs", crypto: { randomUUID: () => "fixture" },
     BrowserWindow: function () { return window; }, desktopLocalControls: () => undefined,
+    screen: { getPrimaryDisplay: () => ({ workAreaSize: { width: 1440, height: 900 } }) },
     session: { fromPartition: () => ({ setPermissionRequestHandler() {}, setPermissionCheckHandler() {}, webRequest: { onBeforeRequest() {} } }) },
     ipcMain: { handle: (key: string, callback: (...args: any[]) => any) => handlers.set(key, callback), removeHandler: (key: string) => {
       if (!destroyed) removedWhileAlive.push(key);
@@ -38,10 +40,12 @@ test("desktop close destroys the polling renderer before removing IPC, without a
   };
   let tick: (() => void) | undefined;
   let missingHandlers = 0;
-  const rendererWindow: any = { addEventListener() {} };
+  const { screen: controllerView, chat } = controllerScreen(element);
+  const rendererWindow: any = { dragonsWorkspace: controllerView, dragonsPresentation: chat, addEventListener() {} };
   vm.runInNewContext(await readFile(new URL("../../desktop/preload.cjs", import.meta.url), "utf8"), {
+    window: rendererWindow,
     require: () => ({ contextBridge: { exposeInMainWorld: (name: string, value: unknown) => { rendererWindow[name] = value; } },
-      ipcRenderer: { invoke: async (channel: string, input: any) => {
+      ipcRenderer: { on() {}, invoke: async (channel: string, input: any) => {
         if (channel === "dragons:request") return { ok: true, value: input.type === "providers" ? [] : { state: "disabled" } };
         const handler = handlers.get(channel);
         if (!handler) { missingHandlers++; throw new Error(`No handler registered for '${channel}'`); }

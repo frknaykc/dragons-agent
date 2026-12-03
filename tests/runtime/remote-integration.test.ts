@@ -40,6 +40,7 @@ test("M74 public client/server complete authenticated approval, continuation and
   const approval = await waitFor("approval_requested"); assert.equal(approval.type, "approval_requested"); if (approval.type !== "approval_requested") return;
   assert.equal((await client.request({ type: "approve", sessionId, runId: approval.runId, approvalId: approval.approvalId, decision: "allow_once" })).ok, true);
   const completed = await waitFor("run_completed"); assert.equal(completed.type, "run_completed");
+  assert.ok(!events.some(event => event.type === "operation_patch"));
   assert.equal(await readFile(join(root, "sentinel.txt"), "utf8"), "approved");
   assert.equal(events.filter((event) => event.type === "assistant_delta").map((event) => event.text).join(""), "remote completed");
   await client.close(); events.length = 0;

@@ -63,6 +63,10 @@ export function screenSize(columns: number, rows: number): { width: number; heig
 }
 
 export function renderScreen(state: TuiState, view: ViewState, columns: number, rows: number): string[] {
+  return renderScreenFrame(state, view, columns, rows).lines;
+}
+
+export function renderScreenFrame(state: TuiState, view: ViewState, columns: number, rows: number) {
   const { width, height } = screenSize(columns, rows);
   const session = state.session;
   const lines = [
@@ -84,18 +88,19 @@ export function renderScreen(state: TuiState, view: ViewState, columns: number, 
   ];
   if (height < 9 || width < 24) {
     // No invisible approval choice can be selected in this mode (adapter enforces it).
-    return [clipLine("Resize terminal (min 25x9)", width), ...Array(Math.max(0, height - 1)).fill("")];
+    return { lines: [clipLine("Resize terminal (min 25x9)", width), ...Array(Math.max(0, height - 1)).fill("")], visibleRows: 0, maxScroll: 0 };
   }
   const available = height - lines.length - bottom.length - 1;
   const content = view.panel === "conversation"
     ? state.messages.flatMap((message) => wrapText(`${message.role === "assistant" ? "Dragon" : message.role === "user" ? "You" : "Info"}: ${message.text}`, width))
     : [...state.activity, ...state.background.map((task) => `Background ${task.id} [${task.state}]${task.report ? `: ${task.report}` : ""}`)].flatMap((text) => wrapText(text, width));
-  const offset = Math.min(Math.max(0, view.scroll), Math.max(0, content.length - available));
+  const maxScroll = Math.max(0, content.length - available);
+  const offset = Math.min(Math.max(0, view.scroll), maxScroll);
   const end = Math.max(0, content.length - offset);
   const visible = content.slice(Math.max(0, end - available), end);
   lines.push(`--- ${view.panel}${offset ? ` (${offset} lines above latest)` : ""} ---`);
   lines.push(...visible, ...Array(Math.max(0, available - visible.length)).fill(""), ...bottom);
-  return lines.slice(0, height).map((line) => clipLine(line, width));
+  return { lines: lines.slice(0, height).map((line) => clipLine(line, width)), visibleRows: available, maxScroll };
 }
 
 function draftWindow(view: ViewState, width: number): string {

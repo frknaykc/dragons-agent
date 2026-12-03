@@ -49,9 +49,11 @@ for (const tui of [false, true]) test(`CT04 ${tui ? "TUI" : "CLI"} composes skil
   await promisify(execFile)("git", ["init", "--quiet", workspace]);
   if (!tui) {
     await mkdir(join(root, "hooks"));
+    // Both the initial commit and the later worktree reflog need a local identity.
+    await promisify(execFile)("git", ["config", "--local", "user.name", "Fixture"], { cwd: workspace });
+    await promisify(execFile)("git", ["config", "--local", "user.email", "fixture@example.invalid"], { cwd: workspace });
     await promisify(execFile)("git", ["add", "note.txt"], { cwd: workspace });
-    await promisify(execFile)("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-      "-c", "commit.gpgsign=false", "-c", `core.hooksPath=${join(root, "hooks")}`, "commit", "-qm", "fixture"], { cwd: workspace });
+    await promisify(execFile)("git", ["-c", "commit.gpgsign=false", "-c", `core.hooksPath=${join(root, "hooks")}`, "commit", "-qm", "fixture"], { cwd: workspace });
     await writeFile(join(workspace, "source-only.txt"), "keep source changes\n");
   }
   const calls: string[] = [];

@@ -2,6 +2,16 @@ import { activateProjectSkill, activateSkill, createSkillsContext, deactivateSki
 import type { SkillReference } from "../skills.js";
 import type { DragonsSession, SessionStore } from "../session-store.js";
 import type { CliCommand } from "./commands.js";
+import { parseSkillsHubCommand, runSkillsHubCommand } from "./skills-hub-command.js";
+import { SkillHubContractError } from "../extension-management-contracts.js";
+import { skillHubMessages } from "../extension-management.js";
+import { redactStoredText } from "../runtime-redaction.js";
+import { terminalText } from "../tui/screen.js";
+import { AUTHORING_USAGE, isSkillAuthoringAction } from "./skill-authoring-command.js";
+
+function displaySkill(text: string): string {
+  return redactStoredText(terminalText(redactStoredText(text.replace(/\r\n?|[\v\f]/g, "\n"))));
+}
 
 export async function listAvailableSkills(directory: string, write: (text: string) => void, workspace?: string): Promise<void> {
   const skills = [...await listSkills(directory), ...(workspace ? await listProjectSkills(workspace) : [])];
@@ -9,7 +19,7 @@ export async function listAvailableSkills(directory: string, write: (text: strin
     write("No Dragons skills are available.\n");
     return;
   }
-  for (const skill of skills) write(`${skill.scope}  ${skill.id}  ${skill.name} — ${skill.description}\n`);
+  for (const skill of skills) write(`${displaySkill(`${skill.scope}  ${skill.id}  ${skill.name} — ${skill.description}`)}\n`);
 }
 
 export function writeSkillNotices(notices: readonly string[], write: (text: string) => void): void {
@@ -50,7 +60,7 @@ export async function runSkillsCommand(input: {
   if (command.action === "show") {
     if (command.scope === "project" && !workingDirectory) throw new Error("Project skills require a workspace.");
     const skill = command.scope === "project" ? await readProjectSkill(workingDirectory!, command.id) : await readSkill(directory, command.id);
-    write(`${skill.id}  ${skill.name}\n${skill.description}\n\n${skill.body}\n`);
+    write(`${displaySkill(`${skill.id}  ${skill.name}\n${skill.description}\n\n${skill.body}`)}\n`);
     return;
   }
   const session = await sessionStore.load(command.sessionId);
@@ -80,9 +90,31 @@ export async function handleInteractiveSkillsCommand(input: {
   sessionStore: SessionStore;
   write: (text: string) => void;
   signal?: AbortSignal;
+  interactive?: boolean;
+  confirm?: () => Promise<boolean>;
 }): Promise<InteractiveSkillsResult> {
   const { task, directory, workingDirectory, activeSkillReferences, session, sessionStore, write } = input;
   input.signal?.throwIfAborted();
+  if (/^\/skills\s/.test(task) && isSkillAuthoringAction(task.split(/\s+/, 2)[1])) {
+    write(`Manual authoring uses a separate local shell command, not chat input:\n${AUTHORING_USAGE}\n`);
+    return { handled: true };
+  }
+  if (task === "/skills hub" || task.startsWith("/skills hub ")) {
+    try {
+      const beforeCommit = async (): Promise<void> => {
+        const current = await sessionStore.load(session.id);
+        if (!current) throw new SkillHubContractError("NO_SESSION");
+        if (current.workingDirectory !== session.workingDirectory || (workingDirectory && workingDirectory !== session.workingDirectory)) throw new SkillHubContractError("STALE_SESSION");
+      };
+      await beforeCommit();
+      await runSkillsHubCommand({ command: parseSkillsHubCommand(task.split(/\s+/).slice(2)), directory, write,
+        interactive: input.interactive, confirm: input.confirm, signal: input.signal, beforeCommit });
+    } catch (error) {
+      const code = error instanceof SkillHubContractError ? error.code : "UNAVAILABLE";
+      write(`${code}: ${skillHubMessages[code]}\n`);
+    }
+    return { handled: true };
+  }
   if (task === "/skills") {
     const counts = new Map<string, number>();
     for (const reference of activeSkillReferences) counts.set(reference.id, (counts.get(reference.id) ?? 0) + 1);
@@ -100,7 +132,7 @@ export async function handleInteractiveSkillsCommand(input: {
     try {
       if (project && !workingDirectory) throw new Error("Project skills require a workspace.");
       const skill = project ? await readProjectSkill(workingDirectory!, id) : await readSkill(directory, id);
-      write(`${skill.id}  ${skill.name}\n${skill.description}\n\n${skill.body}\n`);
+      write(`${displaySkill(`${skill.id}  ${skill.name}\n${skill.description}\n\n${skill.body}`)}\n`);
     } catch (error: unknown) {
       write(`${error instanceof Error ? error.message : "Unable to show skill."}\n`);
     }

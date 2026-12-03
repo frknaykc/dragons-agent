@@ -17,7 +17,8 @@ test("real builtins expose scoped catalogues without reading credentials", () =>
   assert.equal(slashChoices("/model ", ["/model"], registry.list(), "local").length, 1);
   assert.deepEqual(slashChoices("/model custom-private-id", ["/model"], registry.list(), "chatgpt"), []);
   assert.deepEqual(slashChoices("/reasoning ", ["/reasoning"], registry.list(), "chatgpt", "gpt-5.3-codex"), []);
-  assert.ok(slashChoices("/reasoning ", ["/reasoning"], registry.list(), "chatgpt", "gpt-5.4").some((c) => c.value === "/reasoning xhigh"));
+  assert.deepEqual(slashChoices("/reasoning ", ["/reasoning"], registry.list(), "chatgpt", "gpt-5.4"), []);
+  assert.ok(slashChoices("/reasoning ", ["/reasoning"], registry.list(), "openai-api", "gpt-5.4").some((c) => c.value === "/reasoning xhigh"));
 });
 
 test("catalogue validation bounds exact IDs and registration copies immutable metadata", () => {

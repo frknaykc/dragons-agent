@@ -7,8 +7,8 @@ import { createPackageWithOptions } from '@electron/asar';
 import { auditDesktopArchive } from '../../scripts/verify-desktop-package.mjs';
 
 const builder = JSON.parse(await readFile(new URL('../../electron-builder.json', import.meta.url), 'utf8'));
-const desktopAssets = builder.files.filter((file) => file.startsWith('desktop/'));
-const desktopEntries = Object.fromEntries(await Promise.all(desktopAssets.map(async (file) => [file, await readFile(new URL(`../../${file}`, import.meta.url), 'utf8')])));
+const desktopAssets = builder.files.filter((file) => file.startsWith('desktop/') || file === 'dist/remote/dashboard.html' || file === 'dist/remote/dashboard.css');
+const desktopEntries = Object.fromEntries(await Promise.all(desktopAssets.map(async (file) => [file, await readFile(new URL(`../../${file}`, import.meta.url))])));
 const binding = `node_modules/@napi-rs/keyring-${process.platform}-${process.arch}/keyring.${process.platform}-${process.arch}.node`;
 const checkpointBinding = 'native/checkpoint-win32/build/Release/checkpoint_win32.node';
 
@@ -40,7 +40,7 @@ test('M77 archive audit accepts only runtime/package components', async () => {
   await fixture({}, (archive) => assert.equal(auditDesktopArchive(archive).status, 'PASS'));
 });
 
-for (const name of ['desktop/secret-extra.js', '.env', '.hermes/config.json', 'credentials', 'src/runtime.ts', 'tests/fixtures/server.js', 'experiments/macos-native/helper.c', '.test-build/core/runtime.test.js', 'dist/mcp-mock-server.js', 'dist/mcp-official-sdk-server.js', 'dist/runtime.test.js', 'dist/acceptance-live.js', 'node_modules/electron/index.js']) {
+for (const name of ['desktop/icon-extra.png', 'desktop/index.html', 'desktop/renderer.js', 'desktop/ui/extra.js', 'desktop/secret-extra.js', '.env', '.hermes/config.json', 'credentials', 'src/runtime.ts', 'tests/fixtures/server.js', 'experiments/macos-native/helper.c', '.test-build/core/runtime.test.js', 'dist/mcp-mock-server.js', 'dist/mcp-official-sdk-server.js', 'dist/runtime.test.js', 'dist/acceptance-live.js', 'node_modules/electron/index.js']) {
   test(`M77 archive audit rejects ${name}`, async () => {
     await fixture({ [name]: 'non-secret fixture' }, (archive) => assert.throws(() => auditDesktopArchive(archive)));
   });

@@ -2,17 +2,25 @@ name: Desktop package validation
 
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        description: 'macOS ARM64 is active; other targets are deferred, manual diagnostics only'
+        type: choice
+        required: true
+        default: macos-15
+        options:
+          - macos-15
+          - windows-2022
+          - ubuntu-24.04
+          - macos-15-intel
 
 permissions:
   contents: read
 
 jobs:
   package:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    name: Package / ${{ inputs.platform }}
+    runs-on: ${{ inputs.platform }}
     timeout-minutes: 20
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
@@ -23,11 +31,20 @@ jobs:
           version: 11.17.0
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '22.22.2'
+          architecture: ${{ inputs.platform == 'macos-15' && 'arm64' || 'x64' }}
           cache: pnpm
+      - name: Record and verify selected platform
+        env:
+          TARGET_RUNNER: ${{ inputs.platform }}
+        run: >-
+          node -e "const assert = require('node:assert/strict'); const os = require('node:os'); const targets = {'macos-15': ['darwin', 'arm64'], 'macos-15-intel': ['darwin', 'x64'], 'windows-2022': ['win32', 'x64'], 'ubuntu-24.04': ['linux', 'x64']}; const expected = targets[process.env.TARGET_RUNNER]; assert.ok(expected); console.log(JSON.stringify({commit: process.env.GITHUB_SHA, target: process.env.TARGET_RUNNER, platform: process.platform, arch: process.arch, machine: os.machine(), os: os.version(), kernel: os.release(), node: process.version, executable: process.execPath, runner: process.env.ImageOS, imageVersion: process.env.ImageVersion, runnerArch: process.env.RUNNER_ARCH})); assert.equal(process.platform, expected[0]); assert.equal(process.arch, expected[1]); assert.equal(process.env.RUNNER_ARCH, expected[1].toUpperCase()); assert.equal(process.version, 'v22.22.2'); if (expected[1] === 'arm64') assert.equal(os.machine(), 'arm64');"
       - run: pnpm install --frozen-lockfile
       - name: Run deterministic runtime and update safety tests
-        run: pnpm test
+        run: pnpm test ${{ inputs.platform == 'macos-15' && '--environment=hosted' || '' }}
+      - name: Record separate native security acceptance requirement
+        if: inputs.platform == 'macos-15'
+        run: echo 'Hosted package validation is NOT native launch enforcement acceptance. Same-commit physical Mac acceptance via pnpm acceptance:native-security remains mandatory before main integration and release.' >> "$GITHUB_STEP_SUMMARY"
       - run: pnpm desktop:pack
       - name: Audit packaged contents
         shell: bash

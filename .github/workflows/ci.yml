@@ -9,22 +9,9 @@ permissions:
 
 jobs:
   terminal:
-    name: CLI-TUI / ${{ matrix.os }} / ${{ matrix.arch }}
-    runs-on: ${{ matrix.os }}
+    name: CLI-TUI / macos-15 / arm64
+    runs-on: macos-15
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            platform: linux
-            arch: x64
-          - os: macos-15
-            platform: darwin
-            arch: arm64
-          - os: windows-2022
-            platform: win32
-            arch: x64
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -32,31 +19,35 @@ jobs:
           version: 11.17.0
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: '22.22.2'
           cache: pnpm
       - name: Record and verify platform
         env:
-          EXPECTED_PLATFORM: ${{ matrix.platform }}
-          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_PLATFORM: darwin
+          EXPECTED_ARCH: arm64
         run: >-
-          node -e "const assert = require('node:assert/strict'); console.log(JSON.stringify({commit: process.env.GITHUB_SHA, platform: process.platform, arch: process.arch, node: process.version, runner: process.env.ImageOS, imageVersion: process.env.ImageVersion})); assert.equal(process.platform, process.env.EXPECTED_PLATFORM); assert.equal(process.arch, process.env.EXPECTED_ARCH);"
+          node -e "const assert = require('node:assert/strict'); const os = require('node:os'); console.log(JSON.stringify({commit: process.env.GITHUB_SHA, platform: process.platform, arch: process.arch, machine: os.machine(), os: os.version(), kernel: os.release(), node: process.version, executable: process.execPath, runner: process.env.ImageOS, imageVersion: process.env.ImageVersion, runnerArch: process.env.RUNNER_ARCH})); assert.equal(process.platform, process.env.EXPECTED_PLATFORM); assert.equal(process.arch, process.env.EXPECTED_ARCH); assert.equal(os.machine(), 'arm64'); assert.equal(process.env.RUNNER_OS, 'macOS'); assert.equal(process.env.RUNNER_ARCH, 'ARM64'); assert.equal(process.version, 'v22.22.2');"
+      - name: Record native launch enforcement diagnostics (read-only)
+        # Missing diagnostics are reported, not treated as security acceptance.
+        # Hosted CI is NOT native enforcement acceptance; the physical-Mac gate
+        # is separately mandatory for the same commit before main/release.
+        run: >-
+          node -e "const {spawnSync} = require('node:child_process'); for (const [command, args] of [['/usr/bin/csrutil', ['status']], ['/usr/sbin/sysctl', ['security.mac.amfi.launch_constraints_enforced', 'security.mac.amfi.launch_constraints_3rd_party_allowed']]]) { const r = spawnSync(command, args, {encoding: 'utf8', timeout: 10000, maxBuffer: 65536}); console.log(JSON.stringify({command, args, status: r.status, signal: r.signal, stdout: r.stdout, stderr: r.stderr, error: r.error?.code})); }"
       - run: pnpm install --frozen-lockfile
-      - run: pnpm test:terminal
+      - name: Hosted terminal regressions (not native enforcement acceptance)
+        run: pnpm test:terminal --environment=hosted
+      - name: Record separate native security acceptance requirement
+        run: echo 'Native launch enforcement is NOT validated by hosted CI. Same-commit physical Mac acceptance via pnpm acceptance:native-security is mandatory before main integration and release.' >> "$GITHUB_STEP_SUMMARY"
       - name: Verify isolated POSIX TUI terminal lifecycle
-        if: runner.os != 'Windows'
         run: python3 scripts/verify-tui-pty.py
       - run: pnpm typecheck
       - name: Verify installed Node package in an isolated profile
         run: pnpm verify:package
 
   desktop:
-    name: Desktop-Web regression / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+    name: Desktop-Web regression / macos-15
+    runs-on: macos-15
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15, windows-2022]
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -64,17 +55,45 @@ jobs:
           version: 11.17.0
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: '22.22.2'
           cache: pnpm
+      - name: Record and verify platform
+        env:
+          EXPECTED_PLATFORM: darwin
+          EXPECTED_ARCH: arm64
+        run: >-
+          node -e "const assert = require('node:assert/strict'); const os = require('node:os'); console.log(JSON.stringify({commit: process.env.GITHUB_SHA, platform: process.platform, arch: process.arch, machine: os.machine(), os: os.version(), kernel: os.release(), node: process.version, executable: process.execPath, runner: process.env.ImageOS, imageVersion: process.env.ImageVersion, runnerArch: process.env.RUNNER_ARCH})); assert.equal(process.platform, process.env.EXPECTED_PLATFORM); assert.equal(process.arch, process.env.EXPECTED_ARCH); assert.equal(os.machine(), 'arm64'); assert.equal(process.env.RUNNER_OS, 'macOS'); assert.equal(process.env.RUNNER_ARCH, 'ARM64'); assert.equal(process.version, 'v22.22.2');"
+      - name: Record native launch enforcement diagnostics (read-only)
+        run: >-
+          node -e "const {spawnSync} = require('node:child_process'); for (const [command, args] of [['/usr/bin/csrutil', ['status']], ['/usr/sbin/sysctl', ['security.mac.amfi.launch_constraints_enforced', 'security.mac.amfi.launch_constraints_3rd_party_allowed']]]) { const r = spawnSync(command, args, {encoding: 'utf8', timeout: 10000, maxBuffer: 65536}); console.log(JSON.stringify({command, args, status: r.status, signal: r.signal, stdout: r.stdout, stderr: r.stderr, error: r.error?.code})); }"
       - run: pnpm install --frozen-lockfile
-      - name: Test (Linux, sandboxed Electron with a virtual display)
-        if: runner.os == 'Linux'
+      - name: Hosted Desktop regressions (not native enforcement acceptance)
+        run: pnpm test:desktop --environment=hosted
+      - name: Record separate native security acceptance requirement
+        run: echo 'Native launch enforcement is NOT validated by hosted CI. Same-commit physical Mac acceptance via pnpm acceptance:native-security is mandatory before main integration and release.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Frontend unit tests
+        run: pnpm test:frontend
+      - name: Hosted Electron regressions (not physical geometry acceptance)
+        env:
+          DRAGONS_E2E_ENVIRONMENT: hosted
+        run: pnpm test:desktop-e2e
+      - name: Record separate physical geometry acceptance requirement
+        if: always()
+        shell: bash
         run: |
-          node -e "require('electron')" >/dev/null
-          sandbox="$(node -p "require('node:path').join(require('node:path').dirname(require.resolve('electron/package.json')), 'dist/chrome-sandbox')")"
-          sudo chown root:root "$sandbox"
-          sudo chmod 4755 "$sandbox"
-          xvfb-run -a pnpm test:desktop
-      - name: Test
-        if: runner.os != 'Linux'
-        run: pnpm test:desktop
+          echo 'Electron physical geometry is NOT validated by hosted CI. Four exact scenarios are routed to physical acceptance, not passed or skipped. Same-commit clean physical ARM64 Mac acceptance via node scripts/verify-macos-acceptance.mjs must pass all 29 Electron scenarios and native security before main integration/release.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve targeted Electron failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: electron-e2e-failures-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: warn
+          # Playwright deletes passing-test output. Only these five isolated
+          # synthetic fixtures are uploaded; no screen reconfiguration is attempted.
+          path: |
+            test-results/desktop/chat-reference-*/
+            test-results/desktop/plugin-management-*/
+            test-results/desktop/inspector-*/
+            test-results/desktop/desktop-local-React-*/
+            test-results/desktop/sidebar-metrics-*/

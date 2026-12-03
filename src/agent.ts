@@ -1,4 +1,4 @@
-import { InlineContextError, parseInlineReferences, resolveInlineContext } from "./inline-context.js";
+import { InlineContextError, parseInlineReferences, resolveInlineContext, resolveInlineImage } from "./inline-context.js";
 import { INLINE_URL_TOOL } from "./inline-context-url.js";
 import { lspApprovalFromArguments } from "./lsp-approval.js";
 import { collectLspDiagnostics, lspMatches, parseLspConfig, type LspConfig } from "./lsp-diagnostics.js";
@@ -6,6 +6,9 @@ import { isCheckpointFileTool, type AgentTool, type ToolOperation, type ToolResu
 import { discoverProjectContext, type ProjectContext } from "./project-context.js";
 import { compactContextText, DEFAULT_CONTEXT_BUDGET_CHARS } from "./context-budget.js";
 import type { SkillsContext } from "./skills.js";
+import { SkillContextTracker } from "./skill-context-inclusion.js";
+import { validateSessionSnapshotHistory, type SessionSnapshotHistory } from "./session-snapshot-contracts.js";
+import { formatSessionSnapshotContext } from "./session-snapshot-context.js";
 import type { MemoryContext } from "./memory.js";
 import type { DragonsPlan } from "./plan.js";
 import type { ProviderDiagnosticKind, RuntimeDiagnosticsRun } from "./diagnostics.js";
@@ -15,6 +18,10 @@ import { ToolCatalog, TOOL_DESCRIBE_NAME, TOOL_SEARCH_THRESHOLD } from "./tool-c
 import { createProgramTool, PROGRAM_TOOL_NAME, runProgram } from "./programmatic-tool.js";
 import { prepareLifecycleHooks, type LifecycleEvent, type LifecycleHook } from "./lifecycle-hooks.js";
 import { isAbsolute, relative, resolve, sep } from "node:path";
+import { createChromeRun, isChromeReadTool, type AuthorizeBrowserRead } from "./desktop/chrome-read-tools.js";
+import type { createMacTabRun } from "./desktop/mac-tab-chat.js";
+import { randomUUID } from "node:crypto";
+import type { ChatOperationProjection } from "./chat-presentation-contracts.js";
 
 export type ToolCall = {
   callId: string;
@@ -38,6 +45,12 @@ export type AgentUsage = {
 
 export type AgentRequest = {
   task: string;
+  /** Local message recovery is a continuation, even without a provider response ID. */
+  recoveredConversation?: true;
+  /** Request-only untrusted history of the exact target; never propagated to children. */
+  snapshotHistory?: SessionSnapshotHistory;
+  /** Ephemeral image on the first model turn only; never included in continuation state or text events. */
+  image?: { dataUrl: string };
   projectContext?: ProjectContext;
   /** Explicitly activated Dragons skills; distinct from project and provider continuation context. */
   skills?: SkillsContext;
@@ -71,6 +84,8 @@ export type AgentResponse = {
 export type AgentTextDeltaHandler = (text: string) => void;
 
 export type AgentModel = {
+  /** Explicit capability: unsupported adapters must fail before image bytes are read. */
+  acceptsImageInput?: true;
   respond(
     request: AgentRequest,
     onTextDelta?: AgentTextDeltaHandler,
@@ -80,25 +95,36 @@ export type AgentModel = {
 export type AgentEvent =
   | { type: "agent_started"; task: string }
   | { type: "message_delta"; text: string }
-  | { type: "authorization_requested"; name: string; operation: ToolOperation; arguments: string; origin?: "lifecycle" }
-  | { type: "authorization_completed"; name: string; operation: ToolOperation; allowed: boolean; origin?: "lifecycle" }
-  | { type: "tool_started"; name: string; arguments: string; origin?: "lifecycle" }
+  | { type: "authorization_requested"; name: string; operation: ToolOperation; arguments: string; origin?: "lifecycle"; operationId?: string }
+  | { type: "authorization_completed"; name: string; operation: ToolOperation; allowed: boolean; origin?: "lifecycle"; operationId?: string }
+  | { type: "tool_started"; name: string; arguments: string; origin?: "lifecycle"; operationId?: string }
+
   | { type: "tool_completed"; name: string; result: ToolResult;
-      origin?: "lifecycle";
+      origin?: "lifecycle"; operationId?: string;
       /** Authority-owned durable projection, before approval presentation is appended. Null excludes denied calls. */
       observationOutput?: string | null }
   | { type: "agent_error"; message: string }
   | { type: "agent_cancelled"; message: string }
   | { type: "agent_completed"; finalText: string };
 
+export type AgentOperationCompletion = { type: "operation_completed"; operationId: string;
+  completion: ChatOperationProjection["completion"]; changes: ChatOperationProjection["changes"] };
+
 export type AgentRunOptions = {
+  /** Trusted local foreground admission only. Never inherited by child runs. */
+  authorizeBrowserRead?: AuthorizeBrowserRead;
   task: string;
+  /** Bounded quoted conversation, added only after resolving references in the new task. */
+  conversationPrefix?: string;
+  /** Trusted runtime supplies only the current target's validated persisted snapshot. */
+  snapshotHistory?: SessionSnapshotHistory;
   /** Trusted entry points opt in only for a newly submitted user message; never restored/model text. */
   inlineContextReferences?: boolean;
   model: AgentModel;
   tools: AgentTool[];
   /** Isolated child/background runs opt out; foreground CLI/Desktop expose the interpreter. */
   programmaticTools?: boolean;
+  macTabs?: ReturnType<typeof createMacTabRun>;
   workingDirectory?: string;
   projectContext?: ProjectContext;
   skills?: SkillsContext;
@@ -117,6 +143,10 @@ export type AgentRunOptions = {
   /** The optional signal bounds this approval, which may end before the run does. */
   authorize?: (request: ToolAuthorizationRequest, signal?: AbortSignal) => ToolAuthorizationDecision | Promise<ToolAuthorizationDecision>;
   onEvent?: (event: AgentEvent) => void;
+  /** Host accounting observes final adapter responses, never streaming deltas. */
+  onResponseUsage?: (responseId: string, totalTokens?: number) => void;
+  /** Ephemeral, authority-owned evidence; never provider output or durable history. */
+  onOperationCompleted?: (event: AgentOperationCompletion) => void;
   signal?: AbortSignal;
   /** Runtime-only recorder; callers own its in-memory lifecycle and persistence is forbidden. */
   diagnostics?: RuntimeDiagnosticsRun;
@@ -203,9 +233,14 @@ async function executeToolCall(
   visibleAtTurn?: Set<string>,
   nested?: (input: unknown) => Promise<ToolResult>,
   lifecycle?: { started(name: string): Promise<void>; completed(name: string, result: ToolResult): Promise<void> },
+  directBrowser?: ReturnType<typeof createChromeRun>,
+  directMacTabs?: AgentRunOptions["macTabs"],
 ): Promise<ToolOutput & { result: ToolResult }> {
   const diagnosticCall = options.diagnostics?.recordToolCallStarted(toolCall.name);
   let timeoutEvidence = false;
+  const operationId = randomUUID();
+  let completion: ChatOperationProjection["completion"] = "failed";
+  let changes: ChatOperationProjection["changes"] = { state: "unavailable", reason: "not_tracked" };
   try {
     throwIfCancelled(options);
     const tool = visibleAtTurn?.has(toolCall.name) === false ? undefined : tools.get(toolCall.name);
@@ -217,6 +252,7 @@ async function executeToolCall(
         type: "tool_started",
         name: toolCall.name,
         arguments: toolCall.arguments,
+        operationId,
       });
       result = { ok: false, output: `Unknown tool: ${toolCall.name}` };
       observationOutput = result.output;
@@ -226,34 +262,44 @@ async function executeToolCall(
       operation: tool.operation,
       arguments: toolCall.arguments,
     };
-    emit(options, { type: "authorization_requested", ...request });
+    emit(options, { type: "authorization_requested", ...request, operationId });
     const approvalKey = approvalScopeKey(tool, toolCall.arguments);
-    const decision: ToolAuthorizationDecision = sessionApprovals.has(approvalKey)
+    const personal = isChromeReadTool(tool);
+    const macTab = options.macTabs?.tools.includes(tool) === true;
+    const browserCall = personal ? directBrowser?.(tool, parseToolCallArguments(toolCall.arguments), async signal =>
+      !signal.aborted && await options.authorize?.(request, signal) === true && !signal.aborted) : undefined;
+    const decision: ToolAuthorizationDecision = macTab && !directMacTabs ? false : personal ? await browserCall?.authorize() === true : tool.approvalMode !== "per_call" && sessionApprovals.has(approvalKey)
       ? true
       : options.authorize
         ? await options.authorize(request, options.signal)
         : tool.operation === "READ";
     const allowed = decision === true || decision === "session";
-    if (decision === "session") sessionApprovals.add(approvalKey);
+    if (decision === "session" && tool.approvalMode !== "per_call") sessionApprovals.add(approvalKey);
     throwIfCancelled(options);
     emit(options, {
       type: "authorization_completed",
       name: tool.name,
       operation: tool.operation,
       allowed,
+      operationId,
     });
 
     if (!allowed) {
+      completion = "denied";
+      changes = { state: "unavailable", reason: "unavailable" };
       result = { ok: false, output: `Authorization denied for ${tool.name}.` };
     } else {
       emit(options, {
         type: "tool_started",
         name: toolCall.name,
         arguments: toolCall.arguments,
+        operationId,
       });
       await lifecycle?.started(tool.name);
       const input = parseToolCallArguments(toolCall.arguments);
       if (typeof input === "object" && input !== null && "ok" in input) result = input as ToolResult;
+      else if (browserCall) result = await browserCall.execute();
+      else if (macTab && directMacTabs && options.signal) result = await directMacTabs.invoke(tool, input, options.signal);
       else if (tool.name === PROGRAM_TOOL_NAME && nested) result = await nested(input);
       else if (catalog && tool.name === TOOL_DESCRIBE_NAME) {
         const description = catalog.describe(input);
@@ -261,9 +307,14 @@ async function executeToolCall(
         throwIfCancelled(options);
         for (const activated of description.activated) tools.set(activated.name, activated);
       } else result = await tool.execute(input, { signal: options.signal, onTimeout: () => { timeoutEvidence = true; }, changeTracker, checkpoints: tool.operation === "WRITE" && isCheckpointFileTool(tool) ? options.checkpoints : undefined });
+      if (isCheckpointFileTool(tool)) {
+        // Missing result identity during this live call is not restart evidence.
+        changes = options.checkpoints?.operationChanges(result, "unavailable") ?? { state: "unavailable", reason: "unavailable" };
+      }
+      completion = result.ok ? "success" : (changes.state === "available" && changes.uncertainPaths) || result.changedPaths?.length ? "partial" : "failed";
       // Nested tools record their own safe observations. Do not duplicate nested
       // presentation text here: it may include an LSP approval denial.
-      observationOutput = tool.name === PROGRAM_TOOL_NAME ? null : result.output;
+      observationOutput = personal || macTab || tool.name === PROGRAM_TOOL_NAME ? null : result.output;
       changeTracker?.record(result.changedPaths);
       if (result.ok && isCheckpointFileTool(tool) && options.lsp && options.workingDirectory) {
         const reports: string[] = [];
@@ -297,10 +348,14 @@ async function executeToolCall(
       throwIfCancelled(options);
     }
     }
-    emit(options, { type: "tool_completed", name: toolCall.name, result, observationOutput });
+    emit(options, { type: "tool_completed", name: toolCall.name, result, observationOutput, operationId });
     if (tool) await lifecycle?.completed(tool.name, result);
     return { callId: toolCall.callId, output: result.output, result };
   } finally {
+    // Includes cancellation after a verified mutation (e.g. while awaiting LSP).
+    // It does not manufacture ordinary tool output or change cancellation flow.
+    try { options.onOperationCompleted?.({ type: "operation_completed", operationId, completion: options.signal?.aborted ? "cancelled" : completion, changes }); }
+    catch { /* Presentation observers cannot change mutation/cancellation outcomes. */ }
     if (diagnosticCall !== undefined) options.diagnostics?.recordToolCallCompleted(diagnosticCall, timeoutEvidence);
   }
 }
@@ -323,6 +378,8 @@ export async function runAgent(options: AgentRunOptions): Promise<AgentRunResult
   const maxTurns = options.maxTurns ?? DEFAULT_MAX_TURNS;
   const maxToolCalls = options.maxToolCalls;
   if (maxToolCalls !== undefined && (!Number.isSafeInteger(maxToolCalls) || maxToolCalls < 1)) throw new Error("Agent maxToolCalls must be a positive integer.");
+  const directBrowser = options.authorizeBrowserRead && options.signal ? createChromeRun(options.authorizeBrowserRead, options.signal) : undefined;
+  if (!directBrowser) options = { ...options, tools: options.tools.filter(tool => !isChromeReadTool(tool)) };
   const names = new Set(options.tools.map((tool) => tool.name));
   if (names.size !== options.tools.length) throw new Error("Duplicate tool name in active tool registry.");
   if (names.has(PROGRAM_TOOL_NAME)) throw new Error("Reserved program tool name collision.");
@@ -338,6 +395,7 @@ export async function runAgent(options: AgentRunOptions): Promise<AgentRunResult
   let toolOutputs: ToolOutput[] = [];
   let toolCallCount = 0;
   let usage: AgentUsage | undefined;
+  const skillContextTracker = new SkillContextTracker();
   const completedToolCallIds = new Set<string>();
   const sessionApprovals = options.sessionApprovals ?? new Set<string>();
   const contextBudgetChars = options.contextBudgetChars ?? DEFAULT_CONTEXT_BUDGET_CHARS;
@@ -390,13 +448,27 @@ export async function runAgent(options: AgentRunOptions): Promise<AgentRunResult
 
   try {
     throwIfCancelled(options);
+    const snapshotHistory = options.snapshotHistory === undefined ? undefined : validateSessionSnapshotHistory(options.snapshotHistory);
+    if (snapshotHistory !== undefined) {
+      for (const row of snapshotHistory.messages) Object.freeze(row);
+      Object.freeze(snapshotHistory.messages);
+      Object.freeze(snapshotHistory);
+      if (!Number.isSafeInteger(contextBudgetChars) || formatSessionSnapshotContext(snapshotHistory).text.length > contextBudgetChars) {
+        throw new Error("Advisory budget cannot hold the complete framed session snapshot.");
+      }
+    }
     let resolvedTask = options.task;
+    let image: AgentRequest["image"];
     if (options.inlineContextReferences) {
       const refs = parseInlineReferences(options.task);
       if (refs.length) {
         if (!options.workingDirectory) throw new Error("Inline context requires a workspace.");
+        const imageRef = refs.find((ref) => ref.kind === "image");
+        if (imageRef && !options.model.acceptsImageInput) throw new InlineContextError("selected model does not support image input.");
         const signal = AbortSignal.any([...(options.signal ? [options.signal] : []), AbortSignal.timeout(60_000)]);
-        resolvedTask = await waitForInlineContext(signal, resolveInlineContext(options.task, options.workingDirectory, refs, signal, async (url) => {
+        if (imageRef) image = await waitForInlineContext(signal, resolveInlineImage(options.workingDirectory, imageRef.value, signal));
+        const textRefs = refs.filter((ref) => ref.kind !== "image");
+        if (textRefs.length) resolvedTask = await waitForInlineContext(signal, resolveInlineContext(options.task, options.workingDirectory, textRefs, signal, async (url) => {
           const request: ToolAuthorizationRequest = { name: INLINE_URL_TOOL, operation: "EXECUTE", arguments: JSON.stringify({ url }) };
           emit(options, { type: "authorization_requested", ...request });
           // A URL selection does not grant network consent. Never reuse session/tool approvals.
@@ -424,13 +496,17 @@ export async function runAgent(options: AgentRunOptions): Promise<AgentRunResult
 
       try {
         options.diagnostics?.recordModelTurn();
-        response = await options.model.respond({
-          task: resolvedTask,
+        response = await options.model.respond(skillContextTracker.request({
+          task: turns === 1 && options.conversationPrefix ? options.conversationPrefix + resolvedTask : resolvedTask,
+          ...(options.conversationPrefix ? { recoveredConversation: true as const } : {}),
+          snapshotHistory,
+          image: turns === 1 ? image : undefined,
           projectContext,
           skills: options.skills,
           memory: options.memory,
           plan: options.plan,
-          tools: [...tools.values()],
+          // Personal descriptors stay inert in adapters and must not carry registered broker identity.
+          tools: [...tools.values()].map(tool => isChromeReadTool(tool) ? { ...tool } : tool),
           conversationResponseId: options.conversationResponseId,
           continuationState,
           previousResponseId,
@@ -439,7 +515,7 @@ export async function runAgent(options: AgentRunOptions): Promise<AgentRunResult
           signal: options.signal,
           onProviderRetry: () => options.diagnostics?.recordProviderRetry(),
           onProviderDiagnostic: (kind) => options.diagnostics?.recordProviderDiagnostic(kind),
-        }, (text) => emit(options, { type: "message_delta", text }));
+        }), (text) => emit(options, { type: "message_delta", text }));
       } catch (error: unknown) {
         if (options.signal?.aborted) throw new AgentRunCancelledError();
         const message = error instanceof Error ? error.message : "Model request failed.";
@@ -450,6 +526,7 @@ export async function runAgent(options: AgentRunOptions): Promise<AgentRunResult
 
       previousResponseId = response.responseId;
       usage = normalizedUsage(response.usage);
+      options.onResponseUsage?.(response.responseId, usage?.totalTokens);
       if (response.continuationState !== undefined) continuationState = response.continuationState;
 
       if (response.text && !response.textWasStreamed) {
@@ -458,15 +535,17 @@ export async function runAgent(options: AgentRunOptions): Promise<AgentRunResult
 
       if (response.toolCalls.length === 0) {
         await runHooks({ type: "turn_completed" });
+        throwIfCancelled(options);
         emit(options, { type: "agent_completed", finalText: response.text });
+        throwIfCancelled(options);
         options.diagnostics?.complete("success");
-        return {
+        return skillContextTracker.finish({
           finalText: response.text,
           turns,
           responseId: response.responseId,
           ...(usage === undefined ? {} : { usage }),
           continuationState,
-        };
+        });
       }
 
       if (maxToolCalls !== undefined && toolCallCount + response.toolCalls.length > maxToolCalls) {
@@ -498,7 +577,7 @@ export async function runAgent(options: AgentRunOptions): Promise<AgentRunResult
             tools, options, sessionApprovals, changeTracker, catalog, visibleAtTurn, undefined, lifecycle);
           return output.result;
         }, options.signal);
-        const output = await executeToolCall(toolCall, tools, options, sessionApprovals, changeTracker, catalog, visibleAtTurn, nested, lifecycle);
+        const output = await executeToolCall(toolCall, tools, options, sessionApprovals, changeTracker, catalog, visibleAtTurn, nested, lifecycle, directBrowser, options.macTabs);
         toolOutputs.push({ callId: output.callId, output: output.output });
         throwIfCancelled(options);
       }

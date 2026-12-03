@@ -85,6 +85,26 @@ async function fixture(t: TestContext, options: { model?: () => AgentModel; tool
   return { root, server, tokens, store, call, connect, peer, disposals: () => disposals, creations: () => creations };
 }
 
+test("remote owned-session discovery exposes only the authenticated principal's IDs", async (t) => {
+  const f = await fixture(t);
+  const a = f.peer(await f.connect());
+  const b = f.peer(await f.connect(1), 1);
+  const first = value<RuntimeSession>((await a.command({ type: "create" })).reply);
+  const second = value<RuntimeSession>((await b.command({ type: "create" })).reply);
+  const owned = async (principal: number, connection: string, extra: Record<string, string> = {}) =>
+    f.call("/sessions", "GET", undefined, principal, connection, extra);
+  assert.deepEqual(value((await owned(0, a.id)).reply), [first.id]);
+  assert.deepEqual(value((await owned(1, b.id)).reply), [second.id]);
+  assert.equal((await owned(1, a.id)).status, 403);
+  assert.equal((await f.call("/sessions", "GET", undefined, 0)).status, 403);
+  assert.equal((await owned(0, a.id, { origin: "https://evil.invalid" })).status, 403);
+  assert.equal((await f.call("/sessions", "POST", {}, 0, a.id)).status, 404);
+  assert.equal((await f.call("/connection", "DELETE", {}, 0, a.id)).status, 200);
+  assert.equal((await owned(0, a.id)).status, 403);
+  const resumed = f.peer(await f.connect());
+  assert.deepEqual(value((await owned(0, resumed.id)).reply), [first.id]);
+});
+
 for (const decision of ["allow_once", "deny"] as const) {
   test(`M74 real HTTP/SSE WRITE ${decision}, ownership and final result`, { timeout: 10_000 }, async (t) => {
     let executions = 0;

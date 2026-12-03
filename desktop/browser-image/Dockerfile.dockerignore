@@ -1,0 +1,8 @@
+# This build context must never include project files or local credentials.
+*
+!desktop/
+!desktop/browser-container-bridge.mjs
+!desktop/browser-image/
+!desktop/browser-image/start-browser.sh
+!desktop/browser-image/Dockerfile
+!desktop/browser-image/Dockerfile.dockerignore

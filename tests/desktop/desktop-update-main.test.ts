@@ -23,6 +23,7 @@ test("M78 main IPC authenticates the frame and closes update ownership on reload
     const context = vm.createContext({ DesktopBridge, DesktopUpdateController: Updates, page,
       asset: (name: string) => new URL(name, page), fileURLToPath: () => "/fixture/preload.cjs", crypto: { randomUUID: () => "fixture" },
       BrowserWindow: function () { return window; }, desktopLocalControls: () => undefined,
+      screen: { getPrimaryDisplay: () => ({ workAreaSize: { width: 1440, height: 900 } }) },
       session: { fromPartition: () => ({ setPermissionRequestHandler() {}, setPermissionCheckHandler() {}, webRequest: { onBeforeRequest() {} } }) },
       ipcMain: { handle: (key: string, callback: (...args: any[]) => any) => handlers.set(key, callback), removeHandler: (key: string) => handlers.delete(key) } });
     vm.runInContext(binding + "\nglobalThis.open = openDesktop;", context);

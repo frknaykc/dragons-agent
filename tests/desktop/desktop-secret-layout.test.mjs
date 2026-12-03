@@ -22,11 +22,31 @@ if (process.versions.electron) {
       const window = BrowserWindow.getAllWindows().find((candidate) => candidate !== parent);
       await new Promise((resolve) => window.webContents.once('did-finish-load', resolve));
       if (size) window.setContentSize(...size);
-      if (process.env.DRAGONS_LAYOUT_BASELINE) await window.webContents.executeJavaScript("document.body.classList.remove('secret-page')");
+      // Recreate the historical overlap in the disposable window for the negative control.
+      if (process.env.DRAGONS_LAYOUT_BASELINE) await window.webContents.insertCSS('.surface-actions { transform: translateY(-100%); }');
       const geometry = await window.webContents.executeJavaScript(`(() => {
-        const rect = selector => { const r = document.querySelector(selector).getBoundingClientRect(); return {top:r.top,bottom:r.bottom,left:r.left,right:r.right}; };
-        return { title:rect('h1'), description:rect('main > p'), label:rect('label'), input:rect('#secret'), save:rect('[type=submit]'), cancel:rect('#cancel'), width:innerWidth, height:innerHeight, scrollWidth:document.documentElement.scrollWidth, type:document.querySelector('#secret').type, autocomplete:document.querySelector('#secret').autocomplete, blank:document.querySelector('#secret').value === '' };
+        const input = document.getElementById('secret');
+        const rect = element => {
+          if (!element) return null;
+          const { top, bottom, left, right } = element.getBoundingClientRect();
+          return { top, bottom, left, right };
+        };
+        return {
+          title: rect(document.querySelector('h1')),
+          description: rect(document.getElementById(input?.getAttribute('aria-describedby'))),
+          label: rect(input?.labels?.[0]), input: rect(input),
+          save: rect(document.querySelector('[type=submit]')), cancel: rect(document.getElementById('cancel')),
+          width: innerWidth, height: innerHeight, scrollWidth: document.documentElement.scrollWidth,
+          secretPage: document.body.classList.contains('secret-page'),
+          type: input?.type, autocomplete: input?.autocomplete, blank: input?.value === ''
+        };
       })()`);
+      assert.equal(geometry.secretPage, true, 'secret page remains identifiable to the main preload guard');
+      for (const name of ['title', 'description', 'label', 'input', 'save', 'cancel']) {
+        const box = geometry[name];
+        assert.ok(box && box.bottom > box.top && box.right > box.left, `${name} must be present and visible`);
+      }
+      if (size) assert.deepEqual([geometry.width, geometry.height], size, 'verify the requested content viewport');
       assert.ok(geometry.title.bottom <= geometry.description.top, 'title must precede description');
       assert.ok(geometry.description.bottom <= geometry.label.top, 'description must not overlap API-key label');
       assert.ok(geometry.label.bottom <= geometry.input.top, 'label must precede input');

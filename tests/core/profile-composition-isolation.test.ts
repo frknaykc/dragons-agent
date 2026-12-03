@@ -114,12 +114,12 @@ try {
     const status = await cli(['auth', 'status', '--provider', target]);
     assert.ok(reads.length > 0);
     assert.ok(reads.every(value => value === account));
-    assert.match(status, target === 'chatgpt' ? (present ? /signed in/i : /not signed in/i) : (present ? /saved API key present/ : /no saved API key/));
+    assert.match(status, target === 'chatgpt' ? (present ? /stored sign-in found/i : /not signed in/i) : (present ? /saved API key present/ : /no saved API key/));
     reads.length = 0;
     const desktopStatus = await local.auth(target);
     assert.ok(reads.length > 0);
     assert.ok(reads.every(value => value === account));
-    assert.match(desktopStatus, target === 'chatgpt' ? (present ? /^Signed in/ : /^Not signed in/) : (present ? /: API key stored/ : /: No API key stored/));
+    assert.match(desktopStatus, target === 'chatgpt' ? (present ? /stored sign-in found/ : /^Not signed in/) : (present ? /: API key stored/ : /: No API key stored/));
   }
   // Destructive control must only remove its selected provider/profile slot.
   const account = 'api-key:' + name + ':' + provider;

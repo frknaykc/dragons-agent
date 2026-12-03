@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { JSDOM } from 'jsdom';
 import { EventEmitter } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
@@ -88,7 +89,10 @@ test('secret view denies network/permissions and exposes no generic runtime brid
   const packaged = JSON.parse(await readFile(new URL('../../electron-builder.json', import.meta.url), 'utf8'));
   for (const name of ['secret-prompt.mjs', 'secret-preload.cjs', 'secret.html', 'secret.js']) assert.ok(packaged.files.includes(`desktop/${name}`));
   assert.match(html, /type="password"/);
-  assert.match(html, /form-action 'none'/);
+  const document = new JSDOM(html).window.document;
+  assert.match(document.querySelector('meta[http-equiv="Content-Security-Policy"]').content, /form-action 'none'/);
+  assert.equal(document.querySelector('#secret').dataset.slot, 'input');
+  assert.equal(document.querySelector('button[type="submit"]').dataset.slot, 'button');
   assert.doesNotMatch(preload, /dragons:request|dragons:events/);
   assert.doesNotMatch(normalPreload, /secret-submit/);
   assert.doesNotMatch(script, /console\.|localStorage|sessionStorage|dragons\.request/);

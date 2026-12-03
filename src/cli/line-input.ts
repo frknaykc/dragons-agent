@@ -1,9 +1,13 @@
 import { createInterface, emitKeypressEvents, moveCursor, type Key } from "node:readline";
 import { PassThrough, Writable } from "node:stream";
 import { SlashPicker, type SlashChoice } from "../slash-choices.js";
+import { SelectionMenu, type MenuPage, type MenuResult } from "./selection-menu.js";
 
 export type LineInput = {
+  readonly interactive: boolean;
   next(): Promise<IteratorResult<string>>;
+  select(page: MenuPage, load?: (signal: AbortSignal) => Promise<MenuPage>): Promise<MenuResult>;
+  cancelSelection(): boolean;
   composer(): void;
   approval(): void;
   close(): void;
@@ -18,7 +22,8 @@ export function createLineInput(options: {
   write: (text: string) => void;
   terminal: boolean;
   columns?: number;
-  resizeSource?: NodeJS.EventEmitter & { columns?: number };
+  resizeSource?: NodeJS.EventEmitter & { columns?: number; rows?: number };
+  menuCommands?: readonly string[];
   choices: (line: string) => SlashChoice[];
   interrupt: () => void;
 }): LineInput {
@@ -26,7 +31,8 @@ export function createLineInput(options: {
   if (!options.terminal || !input.isTTY || !input.setRawMode) {
     const lines = createInterface({ input, crlfDelay: Infinity, terminal: false });
     const answers = lines[Symbol.asyncIterator]();
-    return { next: () => answers.next(), composer() {}, approval() {}, close: () => lines.close() };
+    return { interactive: false, next: () => answers.next(), select: async () => ({ action: "cancel" }), cancelSelection: () => false,
+      composer() {}, approval() {}, close: () => lines.close() };
   }
   const readWidth = (): number => {
     const columns = options.resizeSource?.columns ?? options.columns;
@@ -43,6 +49,9 @@ export function createLineInput(options: {
   let overlayRows = 0;
   let inserted = false;
   let pending: ((value: IteratorResult<string>) => void) | undefined;
+  let menu: SelectionMenu | undefined;
+  let resolveMenu: ((value: MenuResult) => void) | undefined;
+  let menuLoad: AbortController | undefined;
   const queue: string[] = [];
   const wasRaw = input.isRaw ?? false;
   const wasPaused = input.isPaused();
@@ -55,7 +64,26 @@ export function createLineInput(options: {
     options.write(`\u001b[${overlayRows}A\u001b[${column + 1}G`);
     overlayRows = 0;
   };
+  const finishMenu = (result: MenuResult): boolean => {
+    if (!menu) return false;
+    clear();
+    menu = undefined;
+    menuLoad?.abort();
+    menuLoad = undefined;
+    const resolve = resolveMenu;
+    resolveMenu = undefined;
+    resolve?.(result);
+    return true;
+  };
   const draw = (): void => {
+    if (menu) {
+      const height = options.resizeSource?.rows;
+      const rows = menu.rows(width, height && Number.isFinite(height) ? height : 24);
+      for (const row of rows) options.write(`\n\r\u001b[2K${row}`);
+      overlayRows = rows.length;
+      options.write(`\u001b[${overlayRows}A\u001b[1G`);
+      return;
+    }
     const available = choices();
     if (!available.length) return;
     const selected = picker.selected % available.length;
@@ -74,6 +102,7 @@ export function createLineInput(options: {
   const close = (): void => {
     if (closed) return;
     closed = true;
+    finishMenu({ action: "cancel" });
     clear();
     options.resizeSource?.removeListener("resize", resize);
     input.removeListener("data", data);
@@ -103,6 +132,12 @@ export function createLineInput(options: {
   const keypress = (text: string | undefined, key: Key): void => {
     if (closed) return;
     clear();
+    if (menu) {
+      const result = menu.key(text, key);
+      if (result) finishMenu(result);
+      else draw();
+      return;
+    }
     if (key.ctrl && key.name === "c") {
       if (mode !== "busy") editor.write(null, { ctrl: true, name: "u" });
       picker.reset();
@@ -114,6 +149,7 @@ export function createLineInput(options: {
     const name = key.name === "return" ? "enter" : key.name === "escape" ? "cancel" : key.name;
     if (name === "cancel") { picker.key("cancel", available); return; }
     if (available.length && ["up", "down", "enter", "tab"].includes(name ?? "") &&
+      !(name === "enter" && options.menuCommands?.includes(editor.line.trim())) &&
       !(inserted && name === "enter") && !key.ctrl && !key.meta) {
       inserted = false;
       const value = picker.key(name!, available);
@@ -137,6 +173,15 @@ export function createLineInput(options: {
   const resize = (): void => {
     if (closed) return;
     const nextWidth = readWidth();
+    if (menu) {
+      output.columns = width = nextWidth;
+      // The menu anchor is empty: unlike readline text it never reflows. Clear all
+      // rows below it, including any extra rows created by terminal reflow.
+      options.write("\r\u001b[J");
+      overlayRows = 0;
+      draw();
+      return;
+    }
     if (nextWidth === width) return;
     const previousRow = editor.getCursorPos().rows;
     output.columns = width = nextWidth;
@@ -166,6 +211,30 @@ export function createLineInput(options: {
   input.setRawMode(true);
   input.resume();
   return {
+    interactive: true,
+    select(page, load) {
+      if (closed) return Promise.resolve({ action: "cancel" });
+      if (menu || mode !== "busy") throw new Error("Selection requires idle input ownership.");
+      menu = new SelectionMenu(page);
+      options.write("\r");
+      return new Promise((resolve) => {
+        resolveMenu = resolve;
+        draw();
+        if (load) {
+          const controller = new AbortController();
+          menuLoad = controller;
+          void Promise.resolve().then(() => load(controller.signal)).then((loaded) => {
+            if (closed || controller.signal.aborted || menuLoad !== controller) return;
+            clear();
+            menu = new SelectionMenu(loaded);
+            draw();
+          }, () => {
+            if (!controller.signal.aborted && menuLoad === controller) finishMenu({ action: "cancel" });
+          });
+        }
+      });
+    },
+    cancelSelection: () => finishMenu({ action: "cancel" }),
     next: () => {
       if (queue.length) return Promise.resolve({ done: false, value: queue.shift()! });
       if (closed) return Promise.resolve({ done: true, value: undefined });

@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 import { runAgent, type AgentEvent, type AgentModel, type ToolCall } from "../../dist/agent.js";
+import type { ExecutionRequest } from "../../dist/execution-backend.js";
+import { createConfiguredExecutionBackend } from "../../dist/execution-backend-factory.js";
 import { createCodingTools, type AgentTool, type CodingToolOptions, type ToolOperation } from "../../dist/tools.js";
 
 function deferred<T>() {
@@ -76,6 +78,79 @@ async function getShell(
   assert.ok(shell);
   return shell;
 }
+
+test("configured execution binds host selection to the canonical workspace", async () => {
+  const directory = await workspace();
+  try {
+    assert.equal(await createConfiguredExecutionBackend(undefined, directory), undefined);
+    const backend = await createConfiguredExecutionBackend({ type: "ssh", host: "build-host", remoteWorkspace: "/shared/work" }, directory);
+    assert.ok(backend);
+    assert.deepEqual(await backend.execute({ command: "pwd", workingDirectory: join(directory, "other"), timeoutMilliseconds: 100, maxOutputBytes: 128 }),
+      { ok: false, output: "SSH workspace does not match the trusted local workspace." });
+    if (process.platform === "win32") {
+      await assert.rejects(createConfiguredExecutionBackend({ type: "docker", image: `alpine@sha256:${"a".repeat(64)}` }, directory),
+        /unavailable on Windows/);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("trusted host opt-ins compose web and computer tools without changing default tool authority", async () => {
+  const directory = await workspace();
+  try {
+    const ordinary = await createCodingTools(directory);
+    assert.ok(!ordinary.some((item) => ["web_search", "web_extract", "x_search_recent", "computer_list_windows"].includes(item.name)));
+    const tools = await createCodingTools(directory, {
+      webResearch: { allowRemoteSearch: true, allowUrlExtraction: true,
+        backends: [{ provider: "brave", async token() { throw new Error("Not called at composition."); } }] },
+      specializedSearch: { allowRemoteSearch: true, x: { async bearerToken() { throw new Error("Not called at composition."); } } },
+      computerUse: { allowedApplications: ["org.fixture.app"], async consent() { return false; }, driver: {
+        async listWindows() { return []; },
+        async capture() { throw new Error("Not called at composition."); },
+        async click() { throw new Error("Not called at composition."); },
+        async typeText() { throw new Error("Not called at composition."); },
+      } },
+    });
+    assert.deepEqual(tools.filter((item) => ["web_search", "web_extract", "x_search_recent", "computer_list_windows"].includes(item.name))
+      .map((item) => [item.name, item.operation]), [
+      ["web_search", "READ"], ["web_extract", "READ"], ["x_search_recent", "READ"], ["computer_list_windows", "EXECUTE"],
+    ]);
+    assert.equal(tools.find((item) => item.name === "computer_click_element")?.approvalMode, "per_call");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("host egress requires EXECUTE approval and never forwards a token into shell tools", async () => {
+  const directory = await workspace();
+  const calls: Array<{ url: string; authorization: string; body: string }> = [];
+  let resolutions = 0;
+  const token = "fixture-only-secret";
+  try {
+    const tools = await createCodingTools(directory, { hostEgress: {
+      services: [{ id: "fixture", url: "https://example.test/api", async bearerToken() { resolutions += 1; return token; } }],
+      fetchImpl: async (input, init) => {
+        calls.push({ url: String(input), authorization: new Headers(init?.headers).get("authorization") ?? "", body: String(init?.body) });
+        return new Response(`reply ${token}`);
+      },
+    } });
+    const egress = tools.find((candidate) => candidate.name === "host_service_request");
+    assert.equal(egress?.operation, "EXECUTE");
+    const requests = [{ callId: "egress-1", name: "host_service_request", arguments: JSON.stringify({ service: "fixture", body: { action: "build" } }) }];
+    await runAgent({ task: "Denied", model: modelWithCalls(requests), tools, authorize: () => false });
+    assert.equal(resolutions, 0);
+    assert.equal(calls.length, 0);
+    await runAgent({ task: "Approved", model: modelWithCalls(requests, (outputs) => {
+      assert.deepEqual(outputs, [{ callId: "egress-1", output: "reply [redacted]" }]);
+    }), tools, authorize: () => true });
+    assert.equal(resolutions, 1);
+    assert.deepEqual(calls, [{ url: "https://example.test/api", authorization: `Bearer ${token}`, body: '{"action":"build"}' }]);
+    assert.deepEqual(await egress?.execute({ service: "https://elsewhere.test", body: {} }), { ok: false, output: "Invalid service request." });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("tool calls, authorization, and tool outputs remain in model order", async () => {
   const authorizationStarted = deferred<void>();
@@ -276,6 +351,64 @@ test("cancellation during a model request stops before returned tool calls can e
   controller.abort();
   await assert.rejects(run, { name: "AgentRunCancelledError" });
   assert.equal(executions, 0);
+});
+
+test("a trusted execution backend receives only approved EXECUTE calls and canonical workspace", async () => {
+  const directory = await workspace();
+  const requests: ExecutionRequest[] = [];
+  try {
+    const tools = await createCodingTools(directory, {
+      shellTimeoutMilliseconds: 1234,
+      maxShellOutputBytes: 64,
+      executionBackend: {
+        async execute(request) {
+          requests.push(request);
+          return { ok: true, output: "backend result" };
+        },
+      },
+    });
+    const calls = [{ callId: "execute-1", name: "shell", arguments: JSON.stringify({ command: "pwd" }) }];
+    await writeFile(join(directory, "local.txt"), "local workspace", "utf8");
+    const read = tools.find((tool) => tool.name === "read_file");
+    assert.ok(read);
+    assert.match((await read.execute({ path: "local.txt" })).output, /local workspace/);
+    assert.equal(requests.length, 0);
+    await runAgent({ task: "Denied.", model: modelWithCalls(calls, (outputs) => {
+      assert.deepEqual(outputs, [{ callId: "execute-1", output: "Authorization denied for shell." }]);
+    }), tools, authorize: () => false });
+    assert.equal(requests.length, 0);
+
+    await runAgent({ task: "Approved.", model: modelWithCalls(calls, (outputs) => {
+      assert.deepEqual(outputs, [{ callId: "execute-1", output: "backend result" }]);
+    }), tools, authorize: () => true });
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]?.command, "pwd");
+    assert.equal(requests[0]?.workingDirectory, await realpath(directory));
+    assert.equal(requests[0]?.timeoutMilliseconds, 1234);
+    assert.equal(requests[0]?.maxOutputBytes, 64);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("execution backend output is bounded and aborted calls never reach the backend", async () => {
+  const directory = await workspace();
+  const controller = new AbortController();
+  let executions = 0;
+  try {
+    const shell = await getShell(directory, {
+      maxShellOutputBytes: 32,
+      executionBackend: { async execute() { executions += 1; return { ok: true, output: "x".repeat(1024) }; } },
+    });
+    const result = await shell.execute({ command: "pwd" });
+    assert.match(result.output, /\[output truncated at 112 bytes\]/);
+    controller.abort();
+    assert.deepEqual(await shell.execute({ command: "pwd" }, { signal: controller.signal }),
+      { ok: false, output: "Command cancelled." });
+    assert.equal(executions, 1);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("shell timeout is recoverable and completes within its configured bound", async () => {

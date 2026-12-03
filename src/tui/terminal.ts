@@ -1,4 +1,5 @@
 import { SecretInput } from "./secret-input.js";
+import { ConfirmationInput } from "./confirmation-input.js";
 import { SlashPicker } from "../slash-choices.js";
 import type { ReadStream } from "node:tty";
 import type { Writable } from "node:stream";
@@ -7,7 +8,7 @@ import type { DragonsRuntime } from "../runtime.js";
 import { TuiController } from "./controller.js";
 import type { TuiLocalCommands } from "./local-commands.js";
 import { InputDecoder, type InputAction } from "./input.js";
-import { graphemes, MAX_DRAFT, renderScreen, screenSize, type ViewState } from "./screen.js";
+import { graphemes, MAX_DRAFT, renderScreenFrame, screenSize, type ViewState } from "./screen.js";
 
 export type TuiInput = NodeJS.ReadableStream & Partial<Pick<ReadStream, "isTTY" | "isRaw" | "setRawMode">>;
 export type TuiOutput = Writable & { isTTY?: boolean; columns?: number; rows?: number };
@@ -34,16 +35,29 @@ export async function runTui(runtime: DragonsRuntime, options: TuiOptions = {}):
   let stopped = false;
   let blocked = false;
   let previous: string[] = [];
+  let pageRows = 0;
+  let scrollLimit = 0;
   let approvalId: string | undefined;
   let presentedApprovalId: string | undefined;
+  let confirmationPresented = false;
+  let presentationEpoch = 0;
   let finish!: () => void;
   const done = new Promise<void>((resolve) => { finish = resolve; });
   const secret = new SecretInput();
+  const confirmation = new ConfirmationInput();
   const localCommands = options.localCommands;
   const controller = new TuiController(runtime, schedule, localCommands ? {
     names: localCommands.names,
     execute: (command, context) => localCommands.execute(command, {
       ...context, requestSecret: (signal) => secret.request(signal, schedule),
+      confirm: () => {
+        presentationEpoch++;
+        previous = [];
+        confirmationPresented = false;
+        view.panel = "conversation";
+        view.scroll = 0;
+        return confirmation.request(context.signal, schedule);
+      },
     }),
   } : undefined);
   const decoder = new InputDecoder();
@@ -68,19 +82,29 @@ export async function runTui(runtime: DragonsRuntime, options: TuiOptions = {}):
     const choices = !controller.state.busy && !picker.dismissed ? controller.choices(view.draft) : [];
     const start = Math.max(0, picker.selected - 4);
     view.choices = choices.slice(start, start + 5).map((c, i) => `${start + i === picker.selected ? "›" : " "} ${c.value} — ${c.description}`);
-    const frame = renderScreen(controller.state, secret.active ? { ...view, draft: secret.mask, cursor: 0, choices: [] } : view, output.columns ?? 80, output.rows ?? 24);
+    const frame = renderScreenFrame(controller.state, secret.active ? { ...view, draft: secret.mask, cursor: 0, choices: [] }
+      : confirmation.active ? { ...view, draft: confirmation.prompt, cursor: 0, choices: [] } : view, output.columns ?? 80, output.rows ?? 24);
     let diff = "";
-    frame.forEach((line, index) => {
+    frame.lines.forEach((line, index) => {
       if (previous[index] !== line) diff += `\x1b[${index + 1};1H\x1b[2K${line}`;
     });
-    previous = frame;
+    previous = frame.lines;
+    pageRows = Math.min(10, frame.visibleRows);
+    scrollLimit = frame.maxScroll;
+    if (pageRows > 0) view.scroll = Math.min(view.scroll, scrollLimit);
     if (diff) {
       try {
-        blocked = !output.write(diff);
-        presentedApprovalId = approvalId;
+        const epoch = presentationEpoch, approval = approvalId;
+        const showConfirmation = frame.visibleRows > 0 && confirmation.active && !secret.active && !approval;
+        blocked = !output.write(diff, error => {
+          if (error || stopped || epoch !== presentationEpoch) return;
+          if (approval && approval === controller.state.approval?.approvalId) presentedApprovalId = approval;
+          if (showConfirmation && confirmation.active && !secret.active && !controller.state.approval) confirmationPresented = true;
+        });
       }
       catch { void stop(); }
     }
+
   }
   function restore(): void {
     if (timer) clearTimeout(timer);
@@ -102,6 +126,7 @@ export async function runTui(runtime: DragonsRuntime, options: TuiOptions = {}):
     if (stopPromise) return stopPromise;
     stopped = true;
     secret.cancel();
+    confirmation.cancel();
     // Restore terminal before awaiting potentially slow provider cleanup.
     restore();
     stopPromise = controller.close().finally(() => {
@@ -114,10 +139,14 @@ export async function runTui(runtime: DragonsRuntime, options: TuiOptions = {}):
   }
   function stopEvent(): void { void stop().catch(() => {}); }
   function drain(): void { blocked = false; schedule(); }
-  function resize(): void { previous = []; presentedApprovalId = undefined; view.allowSelected = false; schedule(); }
+  function resize(): void { presentationEpoch++; previous = []; pageRows = 0; presentedApprovalId = undefined; confirmationPresented = false; view.allowSelected = false; schedule(); }
   function handle(action: InputAction): void {
     if (stopped) return;
     if (secret.active) { secret.handle(action); schedule(); return; }
+    if (confirmation.active && !["pageup", "pagedown"].includes(action.type)) {
+      if ((confirmationPresented && !blocked && !controller.state.approval) || ["cancel", "interrupt", "quit"].includes(action.type)) confirmation.handle(action);
+      schedule(); return;
+    }
     if (action.type === "quit") { stopEvent(); return; }
     if (action.type === "interrupt") {
       if (controller.state.busy) controller.cancel(); else stopEvent();
@@ -145,8 +174,8 @@ export async function runTui(runtime: DragonsRuntime, options: TuiOptions = {}):
     }
     if (action.type === "refresh") { void controller.refresh(); return; }
     if (action.type === "tab") { view.panel = view.panel === "conversation" ? "activity" : "conversation"; view.scroll = 0; }
-    if (action.type === "pageup") view.scroll = Math.min(100_000, view.scroll + 10);
-    if (action.type === "pagedown") view.scroll = Math.max(0, view.scroll - 10);
+    if (action.type === "pageup" && pageRows) view.scroll = Math.min(scrollLimit, view.scroll + pageRows);
+    if (action.type === "pagedown" && pageRows) view.scroll = Math.max(0, view.scroll - pageRows);
     if (!controller.state.busy) {
       const parts = graphemes(view.draft);
       if (action.type === "left") view.cursor = Math.max(0, view.cursor - 1);

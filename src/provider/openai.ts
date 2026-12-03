@@ -11,7 +11,8 @@ import type {
   AgentResponse,
   AgentTextDeltaHandler,
 } from "../agent.js";
-import { formatAdvisoryContextForInstructions } from "../advisory-context.js";
+import { assembleAdvisoryContextForInstructions } from "../advisory-context.js";
+import { dispatchWithSkillContext } from "../skill-context-inclusion.js";
 import type { AgentTool } from "../tools.js";
 import { classifyProviderError, retryProviderRequest } from "../retry.js";
 import {
@@ -22,6 +23,10 @@ import {
 } from "./compatibility.js";
 
 export const DEFAULT_OPENAI_MODEL = "gpt-4.1-mini";
+/** Known Responses API image-input model IDs; unknown IDs fail closed. */
+export function openAIModelAcceptsImages(model: string): boolean {
+  return ["gpt-4.1-mini", "gpt-4.1", "gpt-4o", "gpt-4o-mini"].includes(model);
+}
 
 function createClient(storedKey?: string): OpenAI {
   const apiKey = storedKey ?? process.env.OPENAI_API_KEY?.trim();
@@ -115,6 +120,7 @@ export function createOpenAIAgentModel(model = DEFAULT_OPENAI_MODEL, reasoning?:
   const client = createClient(apiKey);
 
   return {
+    ...(openAIModelAcceptsImages(model) ? { acceptsImageInput: true as const } : {}),
     async respond(
       request: AgentRequest,
       onTextDelta?: AgentTextDeltaHandler,
@@ -124,19 +130,28 @@ export function createOpenAIAgentModel(model = DEFAULT_OPENAI_MODEL, reasoning?:
         const previousResponseId = request.previousResponseId
           ?? continuationResponseId(request.continuationState)
           ?? request.conversationResponseId;
+        if (request.image && (!openAIModelAcceptsImages(model) || request.previousResponseId)) {
+          throw new Error("Selected model or continuation does not support image input.");
+        }
+        const assembly = assembleAdvisoryContextForInstructions(request);
         let stream;
         try {
-          stream = await retryProviderRequest(() => client.responses.create({
+          stream = await retryProviderRequest(() => dispatchWithSkillContext(request, assembly, () => client.responses.create({
             model,
             ...(effort ? { reasoning: effort } : {}),
-            input: request.previousResponseId ? toolOutputInput(request) : request.task,
-            instructions: formatAdvisoryContextForInstructions(request),
+            input: request.previousResponseId ? toolOutputInput(request) : request.image
+              ? [{ role: "user", content: [
+                { type: "input_text", text: request.task },
+                { type: "input_image", image_url: request.image.dataUrl, detail: "low" },
+              ] }]
+              : request.task,
+            instructions: assembly.text,
             previous_response_id: previousResponseId,
             tools: request.tools.map(toFunctionTool),
             // M11 requires ordered authorization and execution.
             parallel_tool_calls: false,
             stream: true,
-          }, { signal: request.signal }), { signal: request.signal, onRetry: request.onProviderRetry });
+          }, { signal: request.signal })), { signal: request.signal, onRetry: request.onProviderRetry });
         } catch (error: unknown) {
           if (error instanceof OpenAI.APIError) failure.httpFailure(error.status, error.headers?.get("retry-after"));
           if (request.signal?.aborted) throw error;
@@ -145,6 +160,7 @@ export function createOpenAIAgentModel(model = DEFAULT_OPENAI_MODEL, reasoning?:
         failure.streamStarted();
         const toolCalls: AgentResponse["toolCalls"] = [];
         const completedCallIds = new Set<string>();
+        let totalTokens: number | undefined;
         let responseId = "";
         let text = "";
 
@@ -165,6 +181,8 @@ export function createOpenAIAgentModel(model = DEFAULT_OPENAI_MODEL, reasoning?:
             }
             if (event.type === "response.completed") {
               responseId = event.response.id;
+              const total = event.response.usage?.total_tokens;
+              if (typeof total === "number" && Number.isSafeInteger(total) && total >= 0) totalTokens = total;
               continue;
             }
             if (event.type === "response.failed") throw providerCompatibilityError("openai", "transient");
@@ -185,6 +203,7 @@ export function createOpenAIAgentModel(model = DEFAULT_OPENAI_MODEL, reasoning?:
         return {
           responseId,
           text,
+          ...(totalTokens === undefined ? {} : { usage: { totalTokens } }),
           textWasStreamed: true,
           toolCalls,
           continuationState: { kind: "openai-responses", previousResponseId: responseId },

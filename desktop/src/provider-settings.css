@@ -1,0 +1,21 @@
+@reference "./style.css";
+
+.provider-toolbar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-20); margin-block: var(--space-18) var(--space-28); }
+.provider-toolbar p, .provider-card p, .provider-endpoint p { color: var(--color-muted-foreground); font-size: var(--text-body); line-height: var(--leading-prose); max-width: 80ch; }
+.provider-toolbar button, .provider-card-actions button { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-8); flex-shrink: 0; }
+.provider-group-title { color: var(--color-muted-foreground); font-size: var(--text-body); font-weight: var(--weight-medium); margin: var(--space-24) 0 var(--space-12); }
+.provider-card { display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: var(--space-16); margin-block: var(--space-10); }
+.provider-card h2, .provider-endpoint h2 { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-10); font-size: var(--text-reading); margin: 0 0 var(--space-8); }
+.provider-card p { margin: 0; }
+.provider-card-actions { display: flex; gap: var(--space-10); flex-wrap: wrap; justify-content: flex-end; }
+.provider-connected { gap: var(--space-5); }
+.provider-endpoint { margin-top: var(--space-24); max-width: 48rem; padding-inline: var(--space-16); }
+.provider-endpoint form { display: grid; gap: var(--space-10); margin-top: var(--space-28); }
+.provider-endpoint input { width: 100%; min-width: 0; }
+.provider-dialog { width: min(43rem, calc(100vw / var(--ui-scale, 1) - var(--space-32))); }
+.provider-dialog h2 { font-size: var(--text-title); }
+.provider-dialog > p { color: var(--color-muted-foreground); line-height: var(--leading-prose); }
+.provider-verification { display: grid; justify-items: center; gap: var(--space-16); padding-block: var(--space-28); text-align: center; }
+.provider-verification > span, .provider-verification p { font-size: var(--text-body); color: var(--color-muted-foreground); }
+.provider-verification output { display: block; padding: var(--space-18) var(--space-24); max-width: 100%; overflow-wrap: anywhere; border: var(--border-width) var(--border-style) var(--color-border); border-radius: var(--radius-md); background: var(--color-background); font: var(--weight-semibold) var(--text-display) var(--font-mono); letter-spacing: var(--tracking-eyebrow); user-select: all; }
+@media (width < theme(--breakpoint-workspace)) { .provider-toolbar, .provider-card { align-items: flex-start; flex-direction: column; } .provider-card-actions { justify-content: flex-start; } }

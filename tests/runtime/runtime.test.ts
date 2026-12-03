@@ -155,7 +155,9 @@ test("M71 binds client approval to the pending runtime run before a write execut
     const authorizationStarted = await iterator.next();
     assert.equal(authorizationStarted.value?.type, "tool_activity");
     if (authorizationStarted.value?.type !== "tool_activity") throw new Error("Expected structured tool authorization activity.");
-    assert.deepEqual(authorizationStarted.value, {
+    const { operationId, ...authorizationActivity } = authorizationStarted.value;
+    assert.match(operationId ?? "", /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i);
+    assert.deepEqual(authorizationActivity, {
       type: "tool_activity",
       runId: run.id,
       sessionId: session.id,
@@ -189,7 +191,11 @@ test("M71 binds client approval to the pending runtime run before a write execut
     const result = await run.result;
     assert.equal(result.finalText, "Write approved.");
     assert.equal(toolExecuted, true);
-    assert.deepEqual(remaining.filter((event) => event.type !== "assistant_delta").map((event) => event.type), ["tool_activity", "tool_activity", "tool_activity", "run_completed"]);
+    assert.deepEqual(remaining.filter((event) => event.type !== "assistant_delta").map((event) => event.type), ["tool_activity", "tool_activity", "tool_activity", "operation_patch", "run_completed"]);
+    const patch = remaining.find((event) => event.type === "operation_patch");
+    assert.equal(patch?.projection.operationId, operationId);
+    assert.equal(patch?.projection.changes.state, "unavailable");
+    for (const event of remaining) if (event.type === "tool_activity") assert.equal(event.operationId, operationId);
     assert.equal(remaining.flatMap((event) => event.type === "assistant_delta" ? [event.text] : []).join(""), result.finalText);
     assert.deepEqual(remaining.slice(0, 3).map((event) => event.type === "tool_activity" ? event.phase : undefined), [
       "authorization_completed",
@@ -197,6 +203,81 @@ test("M71 binds client approval to the pending runtime run before a write execut
       "completed",
     ]);
     assert.equal("arguments" in pending.value, false, "raw tool arguments must not enter client events");
+  } finally {
+    await runtime.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("runtime exposes only exact non-BLOCKED plan status scope for a per-call approval", async () => {
+  const root = await mkdtemp(join(tmpdir(), "dragons-plan-approval-scope-"));
+  const id = "12345678-1234-1234-1234-123456789abc";
+  let argumentsText = JSON.stringify({ id, status: "DONE" });
+  const providers = createProviderRegistry([fixtureProvider((): AgentModel => {
+    let turn = 0;
+    return { async respond() {
+      return ++turn === 1
+        ? { responseId: "first", text: "", toolCalls: [{ callId: "plan-1", name: "plan_set_status", arguments: argumentsText }] }
+        : { responseId: "last", text: "Done.", toolCalls: [] };
+    } };
+  })]);
+  const runtime = await createDragonsRuntime({ workingDirectory: root, providerRegistry: providers,
+    sessionStore: createSessionStore(join(root, "sessions"), { providerIds: providers.ids() }), tools: [],
+    memoryDirectory: join(root, "memory"), skillsDirectory: join(root, "skills") });
+  try {
+    for (const [args, expected] of [
+      [JSON.stringify({ id, status: "DONE" }), { kind: "plan_set_status", taskId: id, status: "DONE" }],
+      [JSON.stringify({ id, status: "BLOCKED", blockedReason: "private reason" }), undefined],
+      [JSON.stringify({ id, status: "DONE", extra: "private value" }), undefined],
+      [JSON.stringify({ id: "private id", status: "DONE" }), undefined],
+    ] as const) {
+      argumentsText = args;
+      const session = await runtime.createSession({ provider: "fixture" });
+      const run = await runtime.sendUserInput({ sessionId: session.id, content: "Change plan status." });
+      const iterator = run.events[Symbol.asyncIterator]();
+      let approval: RuntimeEvent | undefined;
+      while (!approval || approval.type !== "approval_requested") approval = (await iterator.next()).value;
+      assert.equal(approval.type, "approval_requested");
+      if (approval.type !== "approval_requested") throw Error("Expected approval event.");
+      assert.deepEqual(approval.planApproval, expected);
+      assert.doesNotMatch(JSON.stringify(approval), /private/);
+      assert.equal(runtime.resolveAuthorization({ runId: run.id, approvalId: approval.approvalId, decision: "deny" }), true);
+      for (;;) { if ((await iterator.next()).done) break; }
+      await run.result;
+    }
+  } finally {
+    await runtime.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("scoped plan status approval changes only the requested session task", async () => {
+  const root = await mkdtemp(join(tmpdir(), "dragons-plan-status-approval-"));
+  let taskId = "";
+  const providers = createProviderRegistry([fixtureProvider((): AgentModel => {
+    let turn = 0;
+    return { async respond() {
+      return ++turn === 1
+        ? { responseId: "first", text: "", toolCalls: [{ callId: "plan-1", name: "plan_set_status", arguments: JSON.stringify({ id: taskId, status: "DONE" }) }] }
+        : { responseId: "last", text: "Done.", toolCalls: [] };
+    } };
+  })]);
+  const sessions = createSessionStore(join(root, "sessions"), { providerIds: providers.ids() });
+  const runtime = await createDragonsRuntime({ workingDirectory: root, providerRegistry: providers,
+    sessionStore: sessions, tools: [], memoryDirectory: join(root, "memory"), skillsDirectory: join(root, "skills") });
+  try {
+    const session = await runtime.createSession({ provider: "fixture" });
+    const plan = createSessionPlanStore(sessions, session.id);
+    taskId = (await plan.add({ title: "Review", description: "Review the fixture." })).id;
+    const run = await runtime.sendUserInput({ sessionId: session.id, content: "Mark reviewed." });
+    for await (const event of run.events) {
+      if (event.type !== "approval_requested") continue;
+      assert.deepEqual(event.planApproval, { kind: "plan_set_status", taskId, status: "DONE" });
+      assert.equal((await plan.list())[0]?.status, "TODO");
+      assert.equal(runtime.resolveAuthorization({ runId: run.id, approvalId: event.approvalId, decision: "allow_once" }), true);
+    }
+    assert.equal((await run.result).finalText, "Done.");
+    assert.equal((await plan.list())[0]?.status, "DONE");
   } finally {
     await runtime.dispose();
     await rm(root, { recursive: true, force: true });

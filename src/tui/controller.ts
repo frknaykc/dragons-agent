@@ -68,7 +68,7 @@ export class TuiController {
           : await this.runtime.createSession({ provider: options.provider, model: options.model });
         if (this.closed) return;
         this.state.session = session;
-        if (options.resume !== undefined) this.message("notice", "Session resumed. The prior transcript is not available through the runtime API.");
+        if (options.resume !== undefined) this.message("notice", "Session resumed. The prior transcript is not available through the runtime API. Any imported snapshot advisory is resent on every model request, using context and potentially billed tokens; /clear retains it. Use /new without imported context.");
         await this.refresh();
       } catch {
         if (!this.closed) this.state.error = "Unable to initialize session. Check the session ID, provider, and model.";
@@ -144,7 +144,7 @@ export class TuiController {
         this.exitRequested = true;
       } else if (command === "/clear") {
         this.state.messages = [];
-        this.message("notice", "Display cleared; saved conversation is unchanged. Use /new to start fresh.");
+        this.message("notice", "Display cleared; saved conversation is unchanged. Any imported snapshot advisory remains and is resent on every model request. Use /new to start without imported snapshot context.");
       } else if (name === "/resume" && args.length !== 1) {
         this.message("notice", "Usage: /resume <id>");
       } else if (command === "/help" || command.startsWith("/help ")) {
@@ -165,8 +165,8 @@ export class TuiController {
           this.state.approval = undefined;
           this.submission = undefined;
           this.message("notice", command.startsWith("/resume ")
-            ? "Session resumed. The prior transcript is not available through the runtime API."
-            : "New session started.");
+            ? "Session resumed. The prior transcript is not available through the runtime API. Any imported snapshot advisory is resent on every model request, using context and potentially billed tokens; /clear retains it. Use /new without imported context."
+            : "New session started without imported snapshot context.");
           await this.refresh();
         }, "Unable to change session. Check the session ID, workspace, provider, and model.");
         this.attachObservation();

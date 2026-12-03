@@ -1,6 +1,34 @@
 # CT03 — Temel terminal coding akışı
 
-> **Tarihsel kaynak:** Bu belge daha büyük 2026-10-23 dirty ağacını anlatır; satır numaraları ve sonuçları ayrı terminal dalının kanıtı değildir. Ayrıştırılmış aday ve yeni sonuçlar için [CT05 kabul kaydı](terminal-delivery-scope.md).
+> **Tarihsel kaynak:** Bu belgenin 2026-10-23 bölümü daha büyük dirty ağacını anlatır; satır numaraları ve sonuçları ayrı terminal dalının kanıtı değildir. Ayrıştırılmış adayın tarihsel sonuçları için [CT05 kabul kaydı](terminal-delivery-scope.md). Aşağıdaki 2026-10-27 canlı CLI kaydı ayrı kaynağa ve kapsama aittir; hiçbir kayıt güncel birleşmiş sürümün kabulü sayılmaz.
+
+## Canlı CLI coding kabulü — 2026-10-27
+
+macOS arm64, Node v22.22.3; `main` / `470aa97` tabanlı commit edilmemiş yerel build. Kullanıcının izin verdiği boş `TestAgent123` dizininde sentetik dosyalar kullanıldı. Mevcut OAuth hizmetiyle **ChatGPT / `gpt-6-astra`**, gerçek provider ve üretim CLI `main()`/runtime/tools/approval yolları POSIX PTY üzerinden çalıştırıldı. Tek kullanımlık host, config/session yollarını scratch altında izole etti; bağımsız `dragons` executable kurulumu veya full-screen `--tui` bu koşunun konusu değildi.
+
+**Son koşu: 11/11 kontrol PASS; örnek Node testleri 3/3 PASS.**
+
+| Kontrol | Kanıt |
+| --- | --- |
+| Başlangıç | Mevcut OAuth ile etkileşimli CLI açıldı; yeniden login gerekmedi. |
+| READ ve continuation | Boşluk/Unicode içeren dosya `read_file` ile okundu, `search_files` ile arandı; dosya içindeki sentetik işaret modelin son yanıtına ulaştı. READ onayı istenmedi. |
+| WRITE ret | Onay beklerken ve ret sonrasında hedef dosya oluşmadı; continuation içinde runtime ret sonucu doğrulandı. |
+| EXECUTE ret | Reddedilen komutun sentinel dosyası oluşmadı; continuation içinde runtime ret sonucu doğrulandı. |
+| WRITE onay | Hatalı toplama örneği onay öncesi değişmedi; onay sonrası dosyanın tam byte içeriği beklenen düzeltmeyle eşleşti. |
+| EXECUTE onay | Başlangıçta 3/3 FAIL olan örnekte `node --test calculator.test.mjs`, modelin düzeltmesinden sonra 3/3 PASS / 0 FAIL verdi; çıktı modele döndü. |
+| Komut hatası | Kasıtlı exit 7 ve stderr işareti başarısız araç sonucu olarak işlendi; model hata kodunu ve işareti bildirdi, tekrar denemedi. |
+| İptal | Çalışan `node wait.cjs` sırasında Ctrl+C composer'a döndürdü; kaydedilen child PID artık yaşamıyordu. |
+| İptal sonrası kullanım | Aynı CLI sürecinde sonraki mesaj gerçek modelden beklenen yanıtı aldı. |
+| Kapanış | CLI exit 0 ve terminal ICANON/ECHO/ISIG restorasyonu doğrulandı. |
+| Restart/resume | Yeni CLI süreci persisted session'ı açtı; model araç kullanmadan önceki dosya işaretini hatırladı. |
+
+Durum çıktısında `thinking`, `reading`, `searching`, `editing`, `running`, `idle` gözlendi; bu, emulator geometrisi veya bütün durum geçişlerinin zamanlama kabulü değildir. `ctx --` halen gösteriliyor: ChatGPT kaydı `usageMetadata: false`, Codex adapter'ı completion usage bilgisini aktarmıyor ve `TerminalRenderer.statusLine()` context değeri geçirmiyor. Sunucunun usage vermediği sonucuna varılmadı. `finishRun()` çalışma başlangıcını temizlediği için idle'daki kronometre `0s`; son tamamlanan çalışma süresini korumuyor. Gerçek usage/context bağlantısı, bilinmiyor sunumu ve süre semantiği açık geliştirme işidir; bu tur ürün kodu değiştirilmedi.
+
+İlk iki deneme kabul sürücüsünün yanlış assertion'larında durdu: beklenen ret simgesi genel hata sanılmıştı; ayrıca reddedilen çağrılar tasarım gereği searchable `toolHistory` içine yazılmıyor. Sürücü gerçek continuation ret sonucunu kontrol edecek şekilde düzeltildi; yukarıdaki sonuç sonraki tam koşuya aittir, bu iki deneme ürün hatası sayılmadı.
+
+Bütün test CLI süreçleri kapatıldı, izole session/config state silindi; reddedilen iki sentinel dosyası yok, bekleyen child süreç yok. Sentetik örnek proje ve düzeltilmiş kaynak test alanında bırakıldı. Credential veya ham provider yanıtı bu belgeye alınmadı.
+
+**Sınırlar:** Windows/Linux, full-screen TUI, model üretimi sürerken ayrı Ctrl+C, resize/görsel emulator kabulü ve yeni paket kurulumu bu koşuda sınanmadı. Kaynak kodu değişmediği için önceki typecheck/regresyon sonuçları yeniden üretilmedi; yeni `release:check` veya uzak CI çalıştırılmadı. Bu dar canlı CLI kanıtı CT03/CLI-TUI kullanılabilirlik kapısını bütünüyle kapatmaz; aşağıdaki 2026-10-23 kanıtı tarihsel ve ayrı kapsamdır. Commit/push yapılmadı.
 
 ## Kapsam ve kaynak — 2026-10-23
 

@@ -6,6 +6,7 @@ import test from "node:test";
 
 import { runAgent, type AgentEvent, type AgentModel, type ToolCall, type ToolOutput } from "../../dist/agent.js";
 import { createCodingTools } from "../../dist/tools.js";
+import { singleToolEvents } from "../fixtures/single-tool-events.js";
 
 async function createWorkspace(): Promise<string> {
   const workspace = await mkdtemp(join(tmpdir(), "dragons-agent-m10-"));
@@ -32,7 +33,7 @@ function modelForToolCall(
 }
 
 function authorizationEvents(events: AgentEvent[]) {
-  return events.filter((event) => event.type === "authorization_requested" || event.type === "authorization_completed");
+  return singleToolEvents(events).filter((event) => event.type === "authorization_requested" || event.type === "authorization_completed");
 }
 
 test("runtime intentionally allows READ without an authorization callback", async () => {

@@ -85,6 +85,39 @@ test("agent loop executes tool calls and returns the final answer on a later mod
   ]);
 });
 
+test("per-call tools cannot inherit session approval for a second invocation", async () => {
+  let approvals = 0;
+  let executions = 0;
+  let turn = 0;
+  const tool: AgentTool = {
+    ...readFileTool,
+    name: "sensitive_action",
+    operation: "EXECUTE",
+    approvalMode: "per_call",
+    async execute() { executions += 1; return { ok: true, output: "done" }; },
+  };
+  const model: AgentModel = {
+    async respond(request) {
+      turn += 1;
+      if (turn === 1) return { responseId: "one", text: "", toolCalls: [
+        { callId: "one", name: tool.name, arguments: "{}" },
+        { callId: "two", name: tool.name, arguments: "{}" },
+      ] };
+      assert.deepEqual(request.toolOutputs, [
+        { callId: "one", output: "done" },
+        { callId: "two", output: "Authorization denied for sensitive_action." },
+      ]);
+      return { responseId: "two", text: "Done", toolCalls: [] };
+    },
+  };
+  await runAgent({ task: "Two actions", model, tools: [tool], authorize: () => {
+    approvals += 1;
+    return approvals === 1 ? "session" : false;
+  } });
+  assert.equal(approvals, 2);
+  assert.equal(executions, 1);
+});
+
 test("agent loop stops at the configured turn limit", async () => {
   const model: AgentModel = {
     async respond() {

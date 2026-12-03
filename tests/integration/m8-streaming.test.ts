@@ -6,6 +6,7 @@ import { runAgent, type AgentEvent, type AgentModel } from "../../dist/agent.js"
 import { main } from "../../dist/cli.js";
 import { createOpenAIAgentModel } from "../../dist/provider/openai.js";
 import type { AgentTool } from "../../dist/tools.js";
+import { singleToolEvents } from "../fixtures/single-tool-events.js";
 
 function responseCompleted(responseId: string): string {
   return `event: response.completed\ndata: ${JSON.stringify({
@@ -83,7 +84,7 @@ test("OpenAI stream deltas, authorization, tool output, and final text flow thro
       arguments: '{"path":"fixture.txt","content":"fixed"}',
     }]);
     assert.equal(result.finalText, "Fix verified.");
-    assert.deepEqual(events, [
+    assert.deepEqual(singleToolEvents(events), [
       { type: "agent_started", task: "Fix the fixture." },
       { type: "message_delta", text: "Applying fix. " },
       {

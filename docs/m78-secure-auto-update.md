@@ -2,6 +2,8 @@
 
 Status: **IN_PROGRESS — no production updater; not milestone acceptance**.
 
+**Current platform contract (2026-12-03):** macOS Apple Silicon (ARM64) is the only active product and first stable full-release target. Windows, Linux and macOS Intel implementation/native acceptance are deferred until after that release is completed and published. The retained cross-platform design, primitives, tests and historical results below are not current support claims or macOS release prerequisites. macOS update, runtime, signing/notarization and data-safety gates remain mandatory; this scope change closes none of them.
+
 ## Agreed sequence and trust policy
 
 M78 → M79 (Configuration & Migration Lifecycle) → M80 (Production Release Gate).
@@ -43,7 +45,7 @@ Before activation can ship, implement and test a platform-specific transactional
 2. Durable activation/recovery journal and restart recovery at every irreversible boundary. Incomplete or corrupt state must retain/recover the known-working executable; never launch an unverified leftover candidate.
 3. A pre-commit health probe that cannot access real config/session/Memory, credentials or user workspaces. The AppImage worker supplies a disposable-profile, allowlisted-environment probe and main-process early exit; it is not an OS sandbox or real-data migration acceptance.
 4. An explicit data-safe policy after commit: do not automatically launch an older binary against data a newer process may have written. Until compatibility is independently established, preserve both binaries/data and fail closed rather than assert automatic rollback is safe.
-5. Actual platform installer/relaunch/recovery evidence on the selected macOS arm64, Windows x64 and Linux x64 matrix. Deterministic fixtures establish only their tested boundary, not native installation or power-loss durability.
+5. Actual macOS ARM64 installer/relaunch/recovery evidence for the active release. Windows x64 and Linux x64 evidence from the earlier matrix, plus macOS Intel acceptance, belong to post-release platform phases. Deterministic fixtures establish only their tested boundary, not native installation or power-loss durability.
 
 ## Acceptance checklist
 

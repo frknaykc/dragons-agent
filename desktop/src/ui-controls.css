@@ -1,0 +1,259 @@
+/* Button and form controls keep native focus, labels and form submission through composition. */
+@layer components {
+  .ui-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-6);
+  }
+}
+.ui-button {
+  min-height: var(--control-md);
+  border-radius: var(--radius-sm);
+  font-weight: var(--weight-medium);
+}
+.ui-button:where([data-variant="default"]) {
+  background-color: var(--color-primary);
+  border-color: var(--color-primary);
+  color: var(--color-primary-foreground);
+}
+.ui-button:where([data-variant="default"]):hover:where(:enabled) {
+  background-color: color-mix(in srgb, var(--color-primary) 90%, var(--color-foreground));
+  box-shadow: inset 0 0 0 var(--border-width) currentColor;
+}
+.ui-button:where([data-variant="secondary"]) {
+  background-color: var(--color-secondary);
+  border-color: transparent;
+  color: var(--color-secondary-foreground);
+}
+.ui-button:where([data-variant="outline"]) {
+  background-color: var(--color-surface);
+  border-color: var(--color-control-border);
+  color: var(--color-foreground);
+}
+.ui-button:where([data-variant="ghost"], [data-variant="link"]) {
+  background-color: transparent;
+  border-color: transparent;
+  color: var(--color-foreground);
+}
+.ui-button:where([data-variant="link"]) {
+  text-decoration: underline;
+  text-underline-offset: var(--space-2);
+}
+.ui-button:where([data-variant="outline"], [data-variant="secondary"], [data-variant="ghost"]):hover:where(:not(:disabled)) {
+  background-color: var(--color-raised);
+  color: var(--color-foreground);
+}
+.ui-button:where([data-variant="destructive"]) {
+  color: var(--color-error);
+  border-color: currentColor;
+  background-color: var(--color-surface);
+}
+.ui-button:where([data-size="sm"], [data-size="icon-xs"]) { min-height: var(--control-sm); }
+.ui-button:where([data-size="lg"], [data-size="icon-lg"]) { min-height: var(--control-lg); }
+@layer components {
+  .ui-button:where([data-size^="icon"]) {
+    display: inline-flex;
+  }
+}
+.ui-button:where([data-size^="icon"]) {
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  min-width: var(--control-md);
+}
+.ui-button:where([data-size="icon-xs"]) { min-width: var(--control-sm); }
+.ui-button:where([data-size="icon-lg"]) { min-width: var(--control-lg); }
+[data-slot="native-select"] { min-height: var(--control-md); appearance: auto; }
+[data-slot="native-select"]:where([data-size="sm"]) { min-height: var(--control-sm); }
+:where([data-slot="input"], [data-slot="textarea"], [data-slot="native-select"], textarea[data-slot="input-group-control"])[aria-invalid="true"] {
+  border-color: var(--color-error);
+}
+/* The focus ring encloses the icon and the field even when the inner input has no border. */
+[data-slot="input-group"]:has(> [data-slot="input-group-control"]:focus-visible) {
+  outline: var(--focus-width) var(--border-style) var(--color-ring);
+  outline-offset: var(--focus-offset);
+}
+:is([data-slot="input"], [data-slot="input-group-control"], [data-slot="native-select"], [data-slot="textarea"]):disabled {
+  cursor: not-allowed;
+  opacity: .55;
+}
+:is([data-slot="context-menu-item"], [data-slot="dropdown-menu-item"], [data-slot="context-menu-sub-trigger"], [data-slot="dropdown-menu-sub-trigger"])[data-highlighted]:focus-visible {
+  outline: var(--focus-width) var(--border-style) var(--color-ring);
+  outline-offset: calc(-1 * var(--focus-width));
+}
+[data-slot="native-select-option"] { color: CanvasText; background: Canvas; }
+:is([data-slot="dropdown-menu-item"], [data-slot="context-menu-item"]):where([data-variant="destructive"]) { color: var(--color-error); }
+[data-slot="badge"] {
+  display: inline-flex;
+  align-items: center;
+  padding-inline: var(--space-4);
+  border-radius: var(--radius-xs);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+}
+[data-slot="badge"]:where([data-variant="secondary"]) { color: var(--color-secondary-foreground); background: var(--color-secondary); }
+[data-slot="badge"]:where([data-variant="default"]) { color: var(--color-primary-foreground); background: var(--color-primary); }
+[data-slot="badge"]:where([data-variant="outline"]) { border: var(--border-width) var(--border-style) var(--color-control-border); }
+[data-slot="badge"]:where([data-variant="destructive"]) { color: var(--color-error); border: var(--border-width) var(--border-style) currentColor; }
+
+/* Portal geometry lives on the slot, so a feature can supply a layout class independently. */
+:where([data-slot="dialog-overlay"], [data-slot="alert-dialog-overlay"]) {
+  position: fixed;
+  inset: 0;
+  z-index: var(--layer-overlay);
+  background: var(--color-scrim);
+  backdrop-filter: blur(var(--space-5));
+}
+:where([data-slot="dialog-content"], [data-slot="alert-dialog-content"]) {
+  position: fixed;
+  z-index: var(--layer-dialog);
+  overflow: auto;
+  padding: var(--space-20);
+  border: var(--border-width) var(--border-style) var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-popover);
+  color: var(--color-popover-foreground);
+  box-shadow: var(--shadow-lg);
+}
+:where([data-slot="dialog-content"][data-layout="center"], [data-slot="alert-dialog-content"]) {
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(40rem, calc(100% - var(--space-32)));
+  max-height: calc(100% - var(--space-32));
+}
+:where([data-slot="dialog-content"][data-layout="fullscreen"]) { inset: var(--space-12); }
+
+/* Portalled hints share their surface and stay inside the available viewport. */
+:where([data-slot="tooltip-content"], [data-slot="hover-card-content"]) {
+  z-index: var(--layer-tooltip);
+  max-inline-size: min(30ch, calc(100vw - var(--space-16)));
+  padding: var(--space-6) var(--space-10);
+  border: var(--border-width) var(--border-style) var(--color-control-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-popover);
+  color: var(--color-popover-foreground);
+  font: var(--text-body)/var(--leading-normal) var(--font-sans);
+  overflow-wrap: anywhere;
+}
+[cmdk-input] { width: 100%; margin-bottom: var(--space-12); }
+[cmdk-list] { max-height: 40dvh; overflow: auto; }
+[cmdk-item] { padding: var(--space-8) var(--space-10); font-size: var(--text-label); cursor: pointer; border-left: var(--border-emphasis) var(--border-style) transparent; }
+[cmdk-item][data-selected="true"] { background: var(--color-raised); border-color: var(--color-signal); }
+[cmdk-group-heading] { font-size: var(--text-micro); text-transform: uppercase; letter-spacing: var(--tracking-eyebrow); color: var(--color-muted-foreground); padding: var(--space-12) var(--space-10) var(--space-5); }
+
+:where([data-slot="tabs-list"]) { display: inline-flex; flex-wrap: wrap; gap: var(--space-4); }
+:where([data-slot="tabs-list"][aria-orientation="vertical"]) { flex-direction: column; }
+[data-slot="tabs-trigger"]:where([data-state="active"]) {
+  border-color: var(--color-primary);
+  background: var(--color-secondary);
+  color: var(--color-secondary-foreground);
+  font-weight: var(--weight-semibold);
+}
+:where([data-slot="context-menu-content"], [data-slot="dropdown-menu-content"], [data-slot="context-menu-sub-content"], [data-slot="dropdown-menu-sub-content"]) {
+  z-index: var(--layer-popover);
+  max-width: calc(100vw - var(--space-16));
+  max-height: min(70dvh, var(--radix-dropdown-menu-content-available-height, var(--radix-context-menu-content-available-height, 70dvh)));
+  overflow-y: auto;
+  padding: var(--space-4);
+  border: var(--border-width) var(--border-style) var(--color-control-border);
+  border-radius: var(--radius-sm);
+  background: var(--color-popover);
+  color: var(--color-popover-foreground);
+  box-shadow: var(--shadow-md);
+}
+@layer components {
+  :where([data-slot="context-menu-item"], [data-slot="dropdown-menu-item"], [data-slot="context-menu-sub-trigger"], [data-slot="dropdown-menu-sub-trigger"]) {
+    display: flex;
+    gap: var(--space-6);
+  }
+}
+:where([data-slot="context-menu-item"], [data-slot="dropdown-menu-item"], [data-slot="context-menu-sub-trigger"], [data-slot="dropdown-menu-sub-trigger"]) {
+  align-items: center;
+  padding: var(--space-4) var(--space-8);
+  border-radius: var(--radius-xs);
+  cursor: default;
+}
+:where([data-slot="context-menu-item"], [data-slot="dropdown-menu-item"], [data-slot="context-menu-sub-trigger"], [data-slot="dropdown-menu-sub-trigger"])[data-highlighted] {
+  background: var(--color-raised);
+}
+:where([data-slot="context-menu-item"], [data-slot="dropdown-menu-item"], [data-slot="context-menu-sub-trigger"], [data-slot="dropdown-menu-sub-trigger"])[data-disabled] {
+  opacity: .5;
+}
+:is([data-slot="context-menu-separator"], [data-slot="dropdown-menu-separator"]) {
+  height: var(--border-width);
+  margin-block: var(--space-4);
+  background: var(--color-border);
+}
+
+/* These registry primitives render native buttons and use Radix state attributes. */
+[data-slot="checkbox"] {
+  min-height: 0; width: var(--icon-md); height: var(--icon-md); padding: 0;
+  border: var(--border-width) var(--border-style) var(--color-control-border);
+  border-radius: var(--radius-xs); background: var(--color-surface);
+}
+[data-slot="checkbox"][data-state="checked"], [data-slot="checkbox"][data-state="indeterminate"] {
+  background: var(--color-primary); color: var(--color-primary-foreground); border-color: var(--color-primary);
+}
+[data-slot="toggle-group-item"], [data-slot="toggle"] {
+  border-radius: var(--radius-sm); color: var(--color-foreground);
+}
+:is([data-slot="toggle-group-item"], [data-slot="toggle"])[data-state="on"] {
+  background-color: var(--color-secondary); color: var(--color-secondary-foreground); border-color: var(--color-primary);
+}
+
+[data-slot="badge"]:is([data-variant="success"], [data-variant="warning"]) {
+  background: var(--color-surface); border: var(--border-width) var(--border-style) currentColor;
+}
+[data-slot="badge"][data-variant="success"] { color: var(--color-success); }
+[data-slot="badge"][data-variant="warning"] { color: var(--color-warning); }
+[data-slot="navigation-menu-link"][aria-current="page"] {
+  border: 0;
+  border-radius: var(--radius-bubble);
+  color: var(--color-accent-ink);
+}
+.ui-button:where([aria-current="page"], [aria-current="true"]) {
+  background: var(--color-secondary); color: var(--color-secondary-foreground);
+}
+
+:is(div, label)[data-slot="input-group"]:has(> input) {
+  display: flex; flex-direction: row; align-items: center; gap: var(--space-8); min-height: var(--control-md);
+  padding-inline: var(--space-8); border: var(--border-width) var(--border-style) var(--color-control-border);
+  border-radius: var(--radius-sm); color: var(--color-muted-foreground); background: var(--color-surface);
+}
+:is(div, label)[data-slot="input-group"]:has(> input:where([data-slot="input-group-control"][aria-invalid="true"])) {
+  border-color: var(--color-error);
+}
+[data-slot="input-group"] > [data-slot="input-group-control"]:focus-visible { outline: none; }
+:is(div, label)[data-slot="input-group"] > input {
+  flex: 1; min-width: 0; border: 0; background: transparent; outline: none;
+}
+/* Bypass the unlayered input color reset while preserving utility and caller colors. */
+@layer components {
+  :where(:is(div, label)[data-slot="input-group"]) > input {
+    color: var(--color-foreground);
+  }
+}
+:where(:is(div, label)[data-slot="input-group"]) > input { color: revert-layer; }
+[data-slot="switch"] {
+  --switch-track: var(--space-32); --switch-thumb: var(--space-16);
+  width: var(--switch-track); min-height: 0; height: calc(var(--switch-thumb) + var(--space-4));
+  padding: var(--space-1); border: var(--border-width) solid var(--color-control-border);
+  border-radius: var(--radius-full); background: var(--color-secondary);
+}
+[data-slot="switch"][data-size="sm"] { --switch-track: var(--space-24); --switch-thumb: var(--space-12); }
+[data-slot="switch-thumb"] { width: var(--switch-thumb); height: var(--switch-thumb); border-radius: var(--radius-full); background: var(--color-foreground); }
+[data-slot="switch"][data-state="checked"] { border-color: var(--color-primary); background: var(--color-primary); }
+[data-slot="switch-thumb"][data-state="checked"] {
+  background: var(--color-primary-foreground); translate: calc(var(--switch-track) - var(--switch-thumb) - var(--space-4)) 0;
+}
+@media (forced-colors: active) {
+  [data-slot="switch"], [data-slot="switch"][data-state="checked"] {
+    border-color: ButtonText;
+    background: ButtonFace;
+  }
+  [data-slot="switch-thumb"], [data-slot="switch-thumb"][data-state="checked"] {
+    background: ButtonText;
+  }
+}

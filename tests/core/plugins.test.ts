@@ -45,6 +45,54 @@ test("plugin discovery validates bounded manifests, skips malformed files and ne
   }
 });
 
+test("plugin discovery rejects invalid UTF-8 inside an otherwise valid manifest name", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "dragons-plugin-encoding-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, manifest.id));
+  const path = join(root, manifest.id, "plugin.json");
+  const bytes = Buffer.from(JSON.stringify({ ...manifest, name: "unique-test-name" }));
+  bytes[bytes.indexOf("unique-test-name")] = 0xff;
+  await writeFile(path, bytes);
+  assert.deepEqual(await discoverPlugins(root), []);
+  await assert.rejects(readPluginManifest(root, manifest.id));
+});
+
+test("plugin manifest IDs and versions must be strings", () => {
+  for (const field of ["id", "version"] as const) {
+    assert.throws(() => validatePluginManifest({ ...manifest, [field]: [manifest[field]] }), /unsupported/, field);
+  }
+});
+
+test("per-call plugin approval is requested again after a session decision", async () => {
+  const plugins = new PluginRegistry();
+  let calls = 0, approvals = 0;
+  plugins.register(manifest, () => [{ ...fixtureTool(async () => ({ ok: true, output: String(++calls) })), approvalMode: "per_call" }]);
+  const sessionApprovals = new Set<string>();
+  await runAgent({ task: "test", tools: plugins.tools(), programmaticTools: false, sessionApprovals,
+    authorize: () => ++approvals === 1 ? "session" : false,
+    model: { async respond(request) {
+      return { responseId: request.toolOutputs.length ? "last" : "first", text: "", toolCalls: request.toolOutputs.length ? [] :
+        ["one", "two"].map(callId => ({ callId, name: "plugin_fixture_inspect", arguments: "{}" })) };
+    } } });
+  assert.equal(approvals, 2);
+  assert.equal(calls, 1);
+  assert.equal(sessionApprovals.size, 0);
+});
+
+test("truncated plugin output ends on a UTF-8 boundary including its marker", async () => {
+  const marker = "\n[plugin output truncated]";
+  for (const char of ["é", "界", "🧪"]) {
+    for (let partial = 1; partial < Buffer.byteLength(char); partial++) {
+      const prefix = "a".repeat(16_384 - Buffer.byteLength(marker) - partial);
+      const plugins = new PluginRegistry();
+      plugins.register(manifest, () => [fixtureTool(async () => ({ ok: true, output: prefix + char.repeat(64) }))]);
+      const { output } = await plugins.tools()[0]!.execute({});
+      assert.ok(Buffer.byteLength(output) <= 16_384);
+      assert.equal(output, prefix + marker);
+    }
+  }
+});
+
 test("trusted plugin registration isolates names and treats every tool as EXECUTE", async () => {
   const plugins = new PluginRegistry();
   let called = 0;
