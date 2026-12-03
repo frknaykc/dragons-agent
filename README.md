@@ -10,7 +10,7 @@
 
 Dragons Agent is a coding agent for the terminal, with an Electron desktop client. It can inspect a workspace, edit files, run commands, and resume saved conversations. File changes and command execution require explicit approval.
 
-**Status:** early public release (`v0.1.0`). Current development targets usable CLI, existing full-screen TUI, and Electron Desktop workflows on macOS, starting with Apple Silicon/arm64. Windows/Linux adaptation and platform acceptance follow the macOS release milestone; existing cross-platform code, tests, and CI remain in place. Desktop packages are development builds, not signed public installers. This priority is not a claim that the macOS release gates have passed.
+**Status:** early public release (`v0.1.0`), not the first stable full release. The only active product platform is **macOS Apple Silicon (ARM64)**, covering CLI, the existing full-screen TUI and Electron Desktop. Windows, Linux and macOS Intel development/support follow completion and publication of the first stable macOS ARM64 release, in separate phases. Their code, test sources and historical acceptance records are preserved, but they are not current required CI or release targets. Desktop packages are development builds, not signed public installers. This scope decision does not mean the macOS release gates have passed.
 
 <p align="center">
   <img src="docs/assets/dragons-cli.png" alt="Dragons Agent interactive CLI" width="960">
@@ -175,7 +175,7 @@ pnpm desktop        # current Electron Desktop; active macOS arm64 release scope
 
 These commands build the current checkout before launching. Desktop packages are not published as signed installers. See [Contributing](CONTRIBUTING.md) for test and build commands.
 
-The active roadmap targets **macOS arm64 only**. CLI, TUI and Electron Desktop usability is an intermediate milestone. Windows x64 and Ubuntu work starts only after the agreed macOS scope of phases 1–12 is complete and the full macOS arm64 release is published. Existing cross-platform code, tests and CI are preserved. See [ROADMAP.md](ROADMAP.md) for release scope and the [platform test plan](docs/platform-test-plan.md) for historical evidence and limits.
+The active roadmap targets **macOS Apple Silicon (ARM64) only**. CLI, TUI and Electron Desktop usability is an intermediate milestone. Windows, Linux and macOS Intel work starts only after the agreed macOS scope of phases 1–12 is complete and the first stable full macOS ARM64 release is published. Automatic CI uses `macos-15` ARM64 runners with OS/CPU/Node 22.22.2 assertions; terminal/runtime, Desktop, frontend, PTY, typecheck/build and package/security regressions remain enabled. The existing manual Desktop package workflow defaults to macOS ARM64; deferred platform choices are optional diagnostics, not support claims or integration gates. See [ROADMAP.md](ROADMAP.md) for release scope and the [platform test plan](docs/platform-test-plan.md) for historical evidence, the six unresolved macOS native-launch failures and verification limits.
 
 The [terminal coding acceptance record](docs/terminal-coding-acceptance.md) covers offline CLI/TUI composition, real workspace tools, approval/denial, cancellation, resume and isolated macOS PTY checks. The [extension access record](docs/terminal-extension-acceptance.md) maps skills, MCP, context, session search, checkpoint and Git/worktree entry points and their limits. These do not establish live provider or Windows/Linux terminal acceptance; the unrelated Web Dashboard regression remains open.
 

@@ -1,6 +1,6 @@
 # Desktop frontend
 
-Dragons Desktop is a local Electron application over the existing TypeScript/Node Dragons runtime. The macOS-first target includes CLI, the existing TUI and Desktop; a separately hosted Web Dashboard is not part of this work. There is no Python/Hermes runtime or `@nous-research/ui` dependency.
+Dragons Desktop is a local Electron application over the existing TypeScript/Node Dragons runtime. The only active product platform is macOS Apple Silicon (ARM64), including CLI, the existing TUI and Desktop. Windows, Linux and macOS Intel development/support are deferred until after completion and publication of the first stable full macOS ARM64 release. Existing cross-platform code, tests and historical acceptance remain; only macOS ARM64 is an automatic CI/release target. A separately hosted Web Dashboard is not part of this work. There is no Python/Hermes runtime or `@nous-research/ui` dependency.
 
 ## Stack and ownership
 

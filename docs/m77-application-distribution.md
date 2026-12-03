@@ -3,6 +3,8 @@
 Status: **CLOSED — accepted for the selected development-distribution scope (2026-09-09)**. This is not public release acceptance. Historical checkpoints below retain their status at the time; the final reconciliation is authoritative.
 Package version remains `dragons-agent@0.1.0`.
 
+**Current platform contract (2026-12-03):** only macOS Apple Silicon (ARM64) is an active product/release target. Windows, Linux and macOS Intel work is deferred until the first stable full macOS ARM64 release is completed and published. The three-platform M77 scope/results below are historical development-distribution evidence, not current support or macOS release prerequisites. Existing package targets and tests are retained. The manual package workflow defaults to `macos-15` ARM64; other platforms require explicit selection and are optional diagnostics.
+
 ## Scope and trust boundary
 
 - Build native desktop application targets from the existing Electron shell and runtime.
@@ -28,7 +30,7 @@ node scripts/verify-desktop-credentials.mjs "path/to/packaged/executable" "path/
 pnpm acceptance:desktop-dmg "desktop-artifacts/Dragons-Agent-0.1.0-mac-arm64.dmg"
 ```
 
-Targets: macOS DMG/ZIP, Windows per-user NSIS, Linux AppImage/DEB. Output is ignored by Git. The archive audit rejects unexpected first-party files, local-state names and bundled development dependencies. It requires all five desktop assets and a host OS/architecture credential binding with unpacked metadata and a regular, nonempty physical sidecar. Signing can change a Mach-O sidecar's size after ASAR metadata was generated; this audit does not assert byte identity or native loadability. The executable smoke separately checks native imports; the native signature gate checks platform signature integrity. Audit success is not a malware scan or arbitrary secret-content detector.
+Retained build targets (not a current support matrix): macOS DMG/ZIP, Windows per-user NSIS, Linux AppImage/DEB. Output is ignored by Git. The archive audit rejects unexpected first-party files, local-state names and bundled development dependencies. It requires all five desktop assets and a host OS/architecture credential binding with unpacked metadata and a regular, nonempty physical sidecar. Signing can change a Mach-O sidecar's size after ASAR metadata was generated; this audit does not assert byte identity or native loadability. The executable smoke separately checks native imports; the native signature gate checks platform signature integrity. Audit success is not a malware scan or arbitrary secret-content detector.
 
 macOS artifacts use an ad-hoc signature and are **not notarized**. Windows signing is not configured. The default Electron icon remains. These are development outputs, not public-trust or product-branding acceptance. Do not disable Gatekeeper, SmartScreen, Chromium sandboxing, or TLS to make acceptance pass.
 
