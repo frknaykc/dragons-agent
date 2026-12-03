@@ -96,6 +96,7 @@
     "test": "pnpm build:tests && pnpm build:desktop-ui && node scripts/run-tests.mjs",
     "test:terminal": "pnpm build:tests && node scripts/run-tests.mjs --suite=terminal",
     "test:desktop": "pnpm build:tests && pnpm build:desktop-ui && node scripts/run-tests.mjs --suite=desktop",
+    "acceptance:native-security": "node scripts/verify-native-security.mjs",
     "dragons": "pnpm build && node dist/cli.js",
     "ui:documents": "node scripts/build-ui-documents.mjs --write",
     "ui:documents:check": "node scripts/build-ui-documents.mjs --check",

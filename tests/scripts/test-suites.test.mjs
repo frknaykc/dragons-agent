@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { test } from "node:test";
+import { nativeEnforcementTests, nativeRegressionFiles } from '../../scripts/native-enforcement-suite.mjs';
 
 const exec = promisify(execFile);
 const runner = new URL("../../scripts/run-tests.mjs", import.meta.url);
@@ -30,6 +31,7 @@ async function fixture(run, files = [...terminalFiles, ...desktopFiles]) {
   try {
     for (const name of ["scripts", ".test-build", "tests"]) await mkdir(join(directory, name));
     await copyFile(runner, join(directory, "scripts/run-tests.mjs"));
+    await copyFile(new URL('./native-enforcement-suite.mjs', runner), join(directory, 'scripts/native-enforcement-suite.mjs'));
     await copyFile(new URL('./test-worker-home.mjs', runner), join(directory, 'scripts/test-worker-home.mjs'));
     await writeFile(join(directory, "package.json"), '{"type":"module"}\n');
     for (const file of files) {
@@ -129,3 +131,47 @@ test("selected suite propagates test failure without running the other suite", a
 test("missing compiled tests still require a build even for a source-only selection", async () => fixture(async ({ invoke }) => {
   await assert.rejects(invoke("--suite=desktop"), /No compiled tests found; run pnpm build:tests/);
 }, ["tests/desktop/layout.test.mjs"]));
+
+async function nativeFixture(run) {
+  return fixture(async context => {
+    for (const [file, names] of Object.entries(nativeEnforcementTests)) {
+      await writeFile(join(context.directory, file), `import { test } from 'node:test';\n` +
+        [...names, 'ordinary native neighbour'].map(name =>
+          `test(${JSON.stringify(name)}, () => console.log(${JSON.stringify('RAN:' + file + ':' + name)}));`).join('\n'));
+    }
+    await run(context);
+  }, [...terminalFiles, ...desktopFiles, ...nativeRegressionFiles]);
+}
+
+test('hosted routing excludes exactly six enforcement tests, not their neighbouring native tests', async () => nativeFixture(async ({ invoke }) => {
+  const all = executed((await invoke()).stdout);
+  const terminal = await invoke('--suite=terminal', '--environment=hosted');
+  const desktop = await invoke('--suite=desktop', '--environment=hosted');
+  const hosted = [...executed(terminal.stdout), ...executed(desktop.stdout)].sort();
+  const native = Object.entries(nativeEnforcementTests).flatMap(([file, names]) => names.map(name => file + ':' + name));
+  assert.equal(native.length, 6);
+  assert.deepEqual([...hosted, ...native].sort(), all);
+  assert.equal(new Set(hosted).size, hosted.length);
+  for (const file of nativeRegressionFiles) assert.ok(hosted.includes(file + ':ordinary native neighbour'));
+  assert.match(terminal.stdout, /NATIVE_ENFORCEMENT_NOT_VALIDATED/);
+  assert.match(desktop.stdout, /NATIVE_ENFORCEMENT_NOT_VALIDATED/);
+}));
+
+test('hosted routing fails closed on manifest drift and invalid environment options', async () => nativeFixture(async ({ invoke, directory }) => {
+  for (const args of [['--environment=unknown'], ['--environment=hosted', '--environment=full']]) {
+    await assert.rejects(invoke(...args), /Invalid test runner arguments/);
+  }
+  await writeFile(join(directory, nativeRegressionFiles[0]), "import { test } from 'node:test'; test('renamed', () => {});\n");
+  await assert.rejects(invoke('--environment=hosted'), /Native enforcement manifest drift/);
+}));
+
+test('hosted routing propagates failures in neighbouring native tests', async () => nativeFixture(async ({ invoke, directory }) => {
+  const file = nativeRegressionFiles[0];
+  const { appendFile } = await import('node:fs/promises');
+  await appendFile(join(directory, file), "\ntest('native neighbour failure', () => { throw new Error('ordinary native failed'); });\n");
+  await assert.rejects(invoke('--environment=hosted'), error => {
+    assert.equal(error.code, 1);
+    assert.match(error.stdout, /ordinary native failed/);
+    return true;
+  });
+}));

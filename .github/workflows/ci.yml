@@ -29,11 +29,15 @@ jobs:
           node -e "const assert = require('node:assert/strict'); const os = require('node:os'); console.log(JSON.stringify({commit: process.env.GITHUB_SHA, platform: process.platform, arch: process.arch, machine: os.machine(), os: os.version(), kernel: os.release(), node: process.version, executable: process.execPath, runner: process.env.ImageOS, imageVersion: process.env.ImageVersion, runnerArch: process.env.RUNNER_ARCH})); assert.equal(process.platform, process.env.EXPECTED_PLATFORM); assert.equal(process.arch, process.env.EXPECTED_ARCH); assert.equal(os.machine(), 'arm64'); assert.equal(process.env.RUNNER_OS, 'macOS'); assert.equal(process.env.RUNNER_ARCH, 'ARM64'); assert.equal(process.version, 'v22.22.2');"
       - name: Record native launch enforcement diagnostics (read-only)
         # Missing diagnostics are reported, not treated as security acceptance.
-        # Existing native denial tests remain authoritative and fail closed.
+        # Hosted CI is NOT native enforcement acceptance; the physical-Mac gate
+        # is separately mandatory for the same commit before main/release.
         run: >-
           node -e "const {spawnSync} = require('node:child_process'); for (const [command, args] of [['/usr/bin/csrutil', ['status']], ['/usr/sbin/sysctl', ['security.mac.amfi.launch_constraints_enforced', 'security.mac.amfi.launch_constraints_3rd_party_allowed']]]) { const r = spawnSync(command, args, {encoding: 'utf8', timeout: 10000, maxBuffer: 65536}); console.log(JSON.stringify({command, args, status: r.status, signal: r.signal, stdout: r.stdout, stderr: r.stderr, error: r.error?.code})); }"
       - run: pnpm install --frozen-lockfile
-      - run: pnpm test:terminal
+      - name: Hosted terminal regressions (not native enforcement acceptance)
+        run: pnpm test:terminal --environment=hosted
+      - name: Record separate native security acceptance requirement
+        run: echo 'Native launch enforcement is NOT validated by hosted CI. Same-commit physical Mac acceptance via pnpm acceptance:native-security is mandatory before main integration and release.' >> "$GITHUB_STEP_SUMMARY"
       - name: Verify isolated POSIX TUI terminal lifecycle
         run: python3 scripts/verify-tui-pty.py
       - run: pnpm typecheck
@@ -63,8 +67,10 @@ jobs:
         run: >-
           node -e "const {spawnSync} = require('node:child_process'); for (const [command, args] of [['/usr/bin/csrutil', ['status']], ['/usr/sbin/sysctl', ['security.mac.amfi.launch_constraints_enforced', 'security.mac.amfi.launch_constraints_3rd_party_allowed']]]) { const r = spawnSync(command, args, {encoding: 'utf8', timeout: 10000, maxBuffer: 65536}); console.log(JSON.stringify({command, args, status: r.status, signal: r.signal, stdout: r.stdout, stderr: r.stderr, error: r.error?.code})); }"
       - run: pnpm install --frozen-lockfile
-      - name: Test
-        run: pnpm test:desktop
+      - name: Hosted Desktop regressions (not native enforcement acceptance)
+        run: pnpm test:desktop --environment=hosted
+      - name: Record separate native security acceptance requirement
+        run: echo 'Native launch enforcement is NOT validated by hosted CI. Same-commit physical Mac acceptance via pnpm acceptance:native-security is mandatory before main integration and release.' >> "$GITHUB_STEP_SUMMARY"
       - name: Frontend unit tests
         run: pnpm test:frontend
       - name: macOS isolated Electron frontend acceptance
