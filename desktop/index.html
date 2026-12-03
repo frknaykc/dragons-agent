@@ -3,45 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; img-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; img-src data:; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'">
 <title>Dragons Agent</title>
-<link rel="stylesheet" href="style.css">
-<script src="renderer.js" defer></script>
+<script type="module" src="./src/main.tsx"></script>
 </head>
 <body>
-<header><div><small>LOCAL RUNTIME / DESKTOP FOUNDATION</small><h1>Dragons Agent</h1></div><span id="status" role="status">Starting</span></header>
-<section aria-label="Session setup" class="setup">
-<label>Provider<select id="provider"><option value="">Host default</option></select></label>
-<label>Model<input id="model" list="model-options" maxlength="256" placeholder="Provider default" aria-describedby="model-help"><datalist id="model-options"></datalist></label>
-<button id="create">New session</button>
-<label>Session ID<input id="resume-id" maxlength="128" placeholder="Saved session ID"></label>
-<button id="resume">Resume</button>
-<button id="refresh">Refresh status</button>
-</section>
-<p id="model-help" class="setup-help">Known models, not verified access. Type a custom ID. New session applies provider/model without signing in.</p>
-<section class="reasoning-setup" aria-label="Attached session reasoning">
-<label>Session reasoning<select id="reasoning" disabled aria-describedby="reasoning-status"></select></label>
-<button id="apply-reasoning" disabled>Apply reasoning</button>
-<p id="reasoning-status" role="status">Create or resume a session to choose reasoning for its next run.</p>
-</section>
-<section class="setup" aria-label="Desktop updates">
-<p id="update-status" role="status">Update status unavailable.</p>
-<button id="update-check" disabled>Check update</button>
-<button id="update-prepare" disabled>Prepare candidate</button>
-<button id="update-cancel" disabled>Cancel update operation</button>
-</section>
-<p id="session">Create or resume a session. Credentials are configured on the trusted host, never in this window.</p>
-<main>
-<section class="conversation"><h2>Conversation</h2><div id="messages" role="log" aria-label="Conversation"></div></section>
-<aside><section id="kanban-board" aria-label="Workspace Kanban board">
-<div class="kanban-heading"><h2>Workspace board</h2><button type="button" id="kanban-refresh">Refresh board</button></div>
-<p id="kanban-status" role="status">Refresh to load tasks across profiles.</p>
-<div id="kanban-columns" class="kanban-columns" aria-label="Kanban task columns"></div>
-<p class="setup-help">View only. Use /kanban in the conversation to change tasks; refresh to see other profiles' changes.</p>
-</section><h2>Tool activity</h2><pre id="activity" aria-live="polite">No activity.</pre></aside>
-</main>
-<section id="approval" hidden aria-label="Operation approval"><strong id="approval-label"></strong><p>Allow only if you trust this operation. Approval applies once to this exact request.</p><button id="deny">Deny</button><button id="allow">Allow once</button></section>
-<form id="composer"><label for="prompt">Coding request</label><textarea id="prompt" maxlength="16000" rows="3" placeholder="Describe the change to make in the launch workspace…" required></textarea><div><button id="send" type="submit" disabled>Send request</button><button id="cancel" type="button" disabled>Cancel run</button></div></form>
-<p id="error" role="alert"></p>
+<div id="root"></div>
+<noscript>Dragons Desktop requires JavaScript in its isolated Electron window.</noscript>
 </body>
 </html>

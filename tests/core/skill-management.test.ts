@@ -54,6 +54,34 @@ test("skill manager rejects traversal, invalid documents, foreign files and link
   assert.equal((await readFile(join(root, "note", "other.txt"), "utf8")), "keep");
 }));
 
+test("draft validation and writes reject credential-like input without changing installed bytes", async () => withRoot(async (root) => {
+  const manager = new SkillManager(root);
+  const candidate = first + "\rpassword: example-placeholder\n";
+  await assert.rejects(manager.validate("note", candidate), /credential-like/i);
+  await assert.rejects(manager.create("note", candidate), /credential-like/i);
+  assert.deepEqual(await readdir(root), []);
+  const original = await manager.create("note", first);
+  await assert.rejects(manager.edit("note", candidate, original.digest), /credential-like/i);
+  assert.equal(await readFile(join(root, "note", "SKILL.md"), "utf8"), first);
+}));
+
+test("independent skill managers cannot both commit the same inspected digest", async () => withRoot(async (root) => {
+  const firstManager = new SkillManager(root);
+  const secondManager = new SkillManager(root);
+  const original = await firstManager.create("note", first);
+  const third = second.replace("quote evidence", "check evidence");
+  const results = await Promise.allSettled([
+    firstManager.edit("note", second, original.digest),
+    secondManager.edit("note", third, original.digest),
+  ]);
+  assert.equal(results.filter((result) => result.status === "fulfilled").length, 1);
+  const failed = results.find((result) => result.status === "rejected");
+  assert.ok(failed?.status === "rejected");
+  assert.match(String(failed.reason), /busy|changed/);
+  const winner = results.findIndex((result) => result.status === "fulfilled");
+  assert.equal(await readFile(join(root, "note", "SKILL.md"), "utf8"), winner === 0 ? second : third);
+}));
+
 test("skill management tools are opt-in and run under runAgent WRITE approval", async () => withRoot(async (root) => {
   const tools = createSkillManagementTools(root);
   assert.deepEqual(tools.map((tool) => [tool.name, tool.operation]), [

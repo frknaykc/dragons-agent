@@ -30,6 +30,7 @@ async function fixture(run, files = [...terminalFiles, ...desktopFiles]) {
   try {
     for (const name of ["scripts", ".test-build", "tests"]) await mkdir(join(directory, name));
     await copyFile(runner, join(directory, "scripts/run-tests.mjs"));
+    await copyFile(new URL('./test-worker-home.mjs', runner), join(directory, 'scripts/test-worker-home.mjs'));
     await writeFile(join(directory, "package.json"), '{"type":"module"}\n');
     for (const file of files) {
       await mkdir(dirname(join(directory, file)), { recursive: true });
@@ -76,6 +77,20 @@ test("default test runner still executes every discovered test", async () => fix
   const { stdout } = await invoke();
   assert.deepEqual(executed(stdout), [...terminalFiles, ...desktopFiles].sort());
 }));
+
+test("parallel test files do not share the caller's Dragons profile or each other's locks", async () => fixture(async ({ invoke, directory }) => {
+  const files = [terminalFiles[0], terminalFiles[5]];
+  for (const file of files) await writeFile(join(directory, file), `
+    import { test } from 'node:test';
+    import { homedir } from 'node:os';
+    test('profile isolation', () => console.log('TEST_HOME=' + JSON.stringify(homedir())));
+  `);
+  const { stdout } = await invoke('--suite=terminal');
+  const homes = [...stdout.matchAll(/TEST_HOME=("[^\r\n]+")/g)].map(match => JSON.parse(match[1]));
+  assert.equal(homes.length, 2);
+  assert.equal(new Set(homes).size, 2);
+  assert.ok(!homes.includes(process.env.HOME) && !homes.includes(process.env.USERPROFILE));
+}, [terminalFiles[0], terminalFiles[5]]));
 
 test("listed suites form a complete non-overlapping partition without executing tests", async () => fixture(async ({ invoke }) => {
   const all = listed((await invoke("--list")).stdout);

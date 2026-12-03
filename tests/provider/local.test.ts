@@ -35,7 +35,7 @@ test("Local Model is a credential-free built-in provider with explicit endpoint 
     streaming: true,
     toolCalls: true,
     toolResultContinuation: true,
-    usageMetadata: false,
+    usageMetadata: true,
   });
   assert.deepEqual(parseDragonsConfig({
     provider: "local",

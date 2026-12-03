@@ -6,7 +6,8 @@ import type {
   AgentUsage,
   ToolCall,
 } from "../agent.js";
-import { formatAdvisoryContextForInstructions } from "../advisory-context.js";
+import { assembleAdvisoryContextForInstructions } from "../advisory-context.js";
+import { dispatchWithSkillContext } from "../skill-context-inclusion.js";
 import { classifyProviderError, retryProviderRequest } from "../retry.js";
 import type { AgentTool } from "../tools.js";
 import {
@@ -355,14 +356,15 @@ export function createOpenRouterAgentModel(options: OpenRouterAgentModelOptions 
           parallel_tool_calls: false,
         };
         if (request.tools.length > 0) body.tools = request.tools.map(toTool);
-        const instructions = formatAdvisoryContextForInstructions(request);
+        const assembly = assembleAdvisoryContextForInstructions(request);
+        const instructions = assembly.text;
         if (instructions) body.messages = [{ role: "system", content: instructions }, ...nextMessages];
 
         let response: Response;
         try {
           response = await retryProviderRequest(async () => {
             failure.beginAttempt();
-            const candidate = await fetchImpl(endpointFor(parsedBaseUrl.toString()), {
+            const candidate = await dispatchWithSkillContext(request, assembly, () => fetchImpl(endpointFor(parsedBaseUrl.toString()), {
               method: "POST",
               headers: {
                 ...(apiKey === undefined ? {} : { authorization: `Bearer ${apiKey}` }),
@@ -371,7 +373,7 @@ export function createOpenRouterAgentModel(options: OpenRouterAgentModelOptions 
               },
               body: JSON.stringify(body),
               signal: request.signal,
-            });
+            }));
             if (!candidate.ok) failure.httpFailure(candidate.status, candidate.headers.get("retry-after"));
             if (candidate.status === 429 || candidate.status >= 500 || candidate.status === 408 || candidate.status === 409 || candidate.status === 425) {
               await candidate.body?.cancel();

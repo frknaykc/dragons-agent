@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 
 import type { AgentModel } from "../../dist/agent.js";
 import { DesktopBridge, type DesktopBridgeReply } from "../../dist/desktop/bridge.js";
+import { createDesktopWorkspaceBrowser } from "../../dist/desktop/workspace-browser.js";
 import { createMemoryStore } from "../../dist/memory.js";
 import { createProviderRegistry } from "../../dist/provider/registry.js";
 import { createDragonsRuntime, type DragonsRuntime, type RuntimeEvent, type RuntimeRunHandle, type RuntimeSession, type RuntimeStatus } from "../../dist/runtime.js";
@@ -130,6 +131,234 @@ test("M73 creates a session, streams runtime events, completes and resumes persi
   const again = await send(f.bridge);
   await f.log.wait("run_completed", again.runId);
   assert.equal((await f.store.load(session.id))?.messages.length, 4);
+});
+
+test("Desktop workspace READ controls validate IPC, require host support and close without exposing host paths", async (t) => {
+  const f = await fixture(t);
+  failure(await f.bridge.request({ type: "workspace_list", path: "" }), "INVALID_MESSAGE");
+  const browser = createDesktopWorkspaceBrowser(f.root);
+  const bridge = new DesktopBridge(f.runtime, () => {}, { workspaceList: browser.list, workspacePreview: browser.preview } as never);
+  t.after(() => bridge.close());
+  await writeFile(join(f.root, "hello.txt"), "Hello\n");
+  for (const invalid of [{ type: "workspace_list", path: "", extra: "x" }, { type: "workspace_preview", path: 2 },
+    { type: "workspace_preview", path: "../hello.txt" }, { type: "workspace_list", path: ".git" }]) {
+    failure(await bridge.request(invalid), "INVALID_MESSAGE");
+  }
+  const listing = value<{ entries: { name: string; path: string; kind: string }[] }>(await bridge.request({ type: "workspace_list", path: "" }));
+  assert.ok(listing.entries.some((entry) => entry.name === "hello.txt" && entry.path === "hello.txt" && entry.kind === "file"));
+  assert.equal(JSON.stringify(listing).includes(f.root), false);
+  assert.deepEqual(value(await bridge.request({ type: "workspace_preview", path: "hello.txt" })),
+    { path: "hello.txt", mimeType: "text/plain", bytes: 6, preview: "Hello\n" });
+  const pending = deferred<{ path: string; entries: []; truncated: boolean }>();
+  const delayed = new DesktopBridge(f.runtime, () => {}, { workspaceList: () => pending.promise } as never);
+  const reply = delayed.request({ type: "workspace_list", path: "" });
+  const closing = delayed.close();
+  pending.resolve({ path: "", entries: [], truncated: false });
+  failure(await reply, "CLOSED");
+  await closing;
+});
+
+test("Desktop file picker is local-only, argument-free, cancellable and cannot outlive the bridge", async (t) => {
+  const f = await fixture(t);
+  failure(await f.bridge.request({ type: "workspace_pick" }), "INVALID_MESSAGE");
+  const pending = deferred<{ path: string; mimeType: string; bytes: number; preview: string } | undefined>();
+  let calls = 0;
+  const bridge = new DesktopBridge(f.runtime, () => {}, { workspacePick: () => { calls++; return pending.promise; } } as never);
+  for (const invalid of [{ type: "workspace_pick", path: "hello.txt" }, { type: "workspace_pick", selected: true }]) {
+    failure(await bridge.request(invalid), "INVALID_MESSAGE");
+  }
+  const reply = bridge.request({ type: "workspace_pick" });
+  assert.equal(calls, 1);
+  const closing = bridge.close();
+  pending.resolve({ path: "hello.txt", mimeType: "text/plain", bytes: 1, preview: "x" });
+  failure(await reply, "CLOSED");
+  await closing;
+  const cancel = new DesktopBridge(f.runtime, () => {}, { workspacePick: async () => undefined } as never);
+  t.after(() => cancel.close());
+  assert.equal(value(await cancel.request({ type: "workspace_pick" })), undefined);
+});
+
+test("Desktop MCP status is read-only, bounded and strips connection details", async (t) => {
+  let servers = [{ id: "fixture", state: "connected", transport: "stdio", toolCount: 2,
+    authentication: "bearer", url: "https://private.example", credentialId: "private-key" }];
+  const f = await fixture(t, { wrapRuntime: (runtime) => ({
+    ...runtime,
+    mcpStatus: () => servers as never,
+  }) });
+  for (const invalid of [{ type: "mcp_status", serverId: "fixture" }, { type: "mcp_status", action: "connect" },
+    { type: "mcp_status", args: [] }]) failure(await f.bridge.request(invalid), "INVALID_MESSAGE");
+  assert.deepEqual(value(await f.bridge.request({ type: "mcp_status" })),
+    [{ id: "fixture", state: "connected", transport: "stdio", toolCount: 2 }]);
+  servers = Array.from({ length: 101 }, (_, index) => ({
+    id: `server-${index}`, state: "connected", transport: "stdio", toolCount: 2,
+    authentication: "bearer", url: "https://private.example", credentialId: "private-key",
+  }));
+  const bounded = value<Array<{ id: string }>>(await f.bridge.request({ type: "mcp_status" }));
+  assert.equal(bounded.length, 100);
+  assert.equal(bounded[99]?.id, "server-99");
+  await f.bridge.close();
+  failure(await f.bridge.request({ type: "mcp_status" }), "CLOSED");
+});
+
+test("Desktop Git review allows only local status/diff intents and discards late replies", async (t) => {
+  const f = await fixture(t);
+  failure(await f.bridge.request({ type: "git_status" }), "INVALID_MESSAGE");
+  failure(await f.bridge.request({ type: "git_diff", path: "tracked.txt" }), "INVALID_MESSAGE");
+  const pending = deferred<{ entries: []; truncated: boolean }>();
+  let calls = 0;
+  const review = new DesktopBridge(f.runtime, () => {}, { gitStatus: () => { calls++; return pending.promise; } } as never);
+  t.after(() => review.close());
+  for (const invalid of [{ type: "git_status", path: "other" }, { type: "git_status", args: ["reset"] },
+    { type: "git_status", operation: "EXECUTE" }]) failure(await review.request(invalid), "INVALID_MESSAGE");
+  assert.equal(calls, 0);
+  const reply = review.request({ type: "git_status" });
+  assert.equal(calls, 1);
+  const closing = review.close();
+  pending.resolve({ entries: [], truncated: false });
+  failure(await reply, "CLOSED");
+  await closing;
+  let diffCalls = 0;
+  const diffPending = deferred<{ path: string; diff: string }>();
+  const diffBridge = new DesktopBridge(f.runtime, () => {}, { gitDiff: (_: string) => { diffCalls++; return diffPending.promise; } } as never);
+  t.after(() => diffBridge.close());
+  for (const invalid of [{ type: "git_diff" }, { type: "git_diff", path: "file", args: ["reset"] },
+    { type: "git_diff", path: "file", operation: "WRITE" }, { type: "git_diff", path: 2 }]) {
+    failure(await diffBridge.request(invalid), "INVALID_MESSAGE");
+  }
+  assert.equal(diffCalls, 0);
+  const diffReply = diffBridge.request({ type: "git_diff", path: "tracked.txt" });
+  assert.equal(diffCalls, 1);
+  const diffClosing = diffBridge.close();
+  diffPending.resolve({ path: "tracked.txt", diff: "fixture" });
+  failure(await diffReply, "CLOSED");
+  await diffClosing;
+});
+
+test("Desktop worktree discovery is local, argument-free and discards late replies", async (t) => {
+  const f = await fixture(t);
+  failure(await f.bridge.request({ type: "git_worktrees" }), "INVALID_MESSAGE");
+  const pending = deferred<{ names: string[]; truncated: boolean }>();
+  let calls = 0;
+  const review = new DesktopBridge(f.runtime, () => {}, { gitWorktrees: () => { calls++; return pending.promise; } } as never);
+  t.after(() => review.close());
+  for (const input of [{ type: "git_worktrees", path: "/" }, { type: "git_worktrees", args: [] }]) {
+    failure(await review.request(input), "INVALID_MESSAGE");
+  }
+  assert.equal(calls, 0);
+  const reply = review.request({ type: "git_worktrees" });
+  assert.equal(calls, 1);
+  const closing = review.close();
+  pending.resolve({ names: ["fixture"], truncated: false });
+  failure(await reply, "CLOSED");
+  await closing;
+});
+
+test("Desktop branch discovery is local, argument-free and discards late replies", async (t) => {
+  const f = await fixture(t);
+  failure(await f.bridge.request({ type: "git_branches" }), "INVALID_MESSAGE");
+  const pending = deferred<{ entries: { name: string; current: boolean }[]; truncated: boolean; detached: boolean }>();
+  let calls = 0;
+  const review = new DesktopBridge(f.runtime, () => {}, { gitBranches: () => { calls++; return pending.promise; } } as never);
+  t.after(() => review.close());
+  for (const input of [{ type: "git_branches", path: "/" }, { type: "git_branches", args: ["checkout"] }]) {
+    failure(await review.request(input), "INVALID_MESSAGE");
+  }
+  assert.equal(calls, 0);
+  const reply = review.request({ type: "git_branches" });
+  assert.equal(calls, 1);
+  const closing = review.close();
+  pending.resolve({ entries: [{ name: "main", current: true }], truncated: false, detached: false });
+  failure(await reply, "CLOSED");
+  await closing;
+});
+
+test("Desktop session discovery is local, argument-free and drops replies after close", async (t) => {
+  const f = await fixture(t);
+  failure(await f.bridge.request({ type: "session_list" }), "INVALID_MESSAGE");
+  const pending = deferred<{ id: string; provider: string; updatedAt: string }[]>();
+  const bridge = new DesktopBridge(f.runtime, () => {}, { sessionList: () => pending.promise } as never);
+  t.after(() => bridge.close());
+  for (const input of [{ type: "session_list", directory: "/private" }, { type: "session_list", all: "true" }]) {
+    failure(await bridge.request(input), "INVALID_MESSAGE");
+  }
+  const reply = bridge.request({ type: "session_list" });
+  const closing = bridge.close();
+  pending.resolve([{ id: "00000000-0000-0000-0000-000000000001", provider: "local", updatedAt: "2026-10-21T00:00:00.000Z" }]);
+  failure(await reply, "CLOSED");
+  await closing;
+});
+
+test("Desktop profile discovery is local, argument-free and drops replies after close", async (t) => {
+  const f = await fixture(t);
+  failure(await f.bridge.request({ type: "profile_list" }), "INVALID_MESSAGE");
+  const pending = deferred<{ current: string; names: string[] }>();
+  let calls = 0;
+  const bridge = new DesktopBridge(f.runtime, () => {}, { profileList: () => { calls++; return pending.promise; } } as never);
+  t.after(() => bridge.close());
+  for (const invalid of [{ type: "profile_list", name: "other" }, { type: "profile_list", args: ["work"] }, { type: "profile_list", operation: "WRITE" }]) {
+    failure(await bridge.request(invalid), "INVALID_MESSAGE");
+  }
+  assert.equal(calls, 0);
+  const reply = bridge.request({ type: "profile_list" });
+  assert.equal(calls, 1);
+  const closing = bridge.close();
+  pending.resolve({ current: "default", names: ["default"] });
+  failure(await reply, "CLOSED");
+  await closing;
+});
+
+test("Desktop skill discovery is local, argument-free and drops replies after close", async (t) => {
+  const f = await fixture(t);
+  failure(await f.bridge.request({ type: "skill_list" }), "INVALID_MESSAGE");
+  const pending = deferred<{ id: string; scope: "USER" | "PROJECT" }[]>();
+  let calls = 0;
+  const bridge = new DesktopBridge(f.runtime, () => {}, { skillList: () => { calls++; return pending.promise; } } as never);
+  t.after(() => bridge.close());
+  for (const invalid of [{ type: "skill_list", directory: "/private" }, { type: "skill_list", action: "activate" },
+    { type: "skill_list", args: [] }]) failure(await bridge.request(invalid), "INVALID_MESSAGE");
+  assert.equal(calls, 0);
+  const reply = bridge.request({ type: "skill_list" });
+  assert.equal(calls, 1);
+  const closing = bridge.close();
+  pending.resolve([{ id: "fixture", scope: "USER" }]);
+  failure(await reply, "CLOSED");
+  await closing;
+});
+
+test("Desktop automation discovery is local, argument-free and drops replies after close", async (t) => {
+  const f = await fixture(t);
+  failure(await f.bridge.request({ type: "automation_list" }), "INVALID_MESSAGE");
+  const pending = deferred<{ id: string; state: "active" | "paused" | "finished"; kind: "cron" | "once"; nextRunAt?: string }[]>();
+  let calls = 0;
+  const bridge = new DesktopBridge(f.runtime, () => {}, { automationList: () => { calls++; return pending.promise; } } as never);
+  t.after(() => bridge.close());
+  for (const input of [{ type: "automation_list", action: "trigger" }, { type: "automation_list", directory: "/private" },
+    { type: "automation_list", args: [] }]) failure(await bridge.request(input), "INVALID_MESSAGE");
+  assert.equal(calls, 0);
+  const reply = bridge.request({ type: "automation_list" });
+  assert.equal(calls, 1);
+  const closing = bridge.close();
+  pending.resolve([{ id: "00000000-0000-0000-0000-000000000001", state: "active", kind: "cron" }]);
+  failure(await reply, "CLOSED");
+  await closing;
+});
+
+test("Desktop memory discovery is local, argument-free and drops replies after close", async (t) => {
+  const f = await fixture(t);
+  failure(await f.bridge.request({ type: "memory_list" }), "INVALID_MESSAGE");
+  const pending = deferred<{ id: string; scope: "USER" | "PROJECT"; createdAt: string }[]>();
+  let calls = 0;
+  const bridge = new DesktopBridge(f.runtime, () => {}, { memoryList: () => { calls++; return pending.promise; } } as never);
+  t.after(() => bridge.close());
+  for (const input of [{ type: "memory_list", scope: "USER" }, { type: "memory_list", action: "delete" },
+    { type: "memory_list", id: "anything" }]) failure(await bridge.request(input), "INVALID_MESSAGE");
+  assert.equal(calls, 0);
+  const reply = bridge.request({ type: "memory_list" });
+  assert.equal(calls, 1);
+  const closing = bridge.close();
+  pending.resolve([{ id: "00000000-0000-4000-8000-000000000001", scope: "USER", createdAt: "2027-01-01T00:00:00.000Z" }]);
+  failure(await reply, "CLOSED");
+  await closing;
 });
 
 for (const decision of ["allow_once", "deny"] as const) {

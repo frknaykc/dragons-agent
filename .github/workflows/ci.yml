@@ -32,7 +32,7 @@ jobs:
           version: 11.17.0
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: '22.22.2'
           cache: pnpm
       - name: Record and verify platform
         env:
@@ -64,7 +64,7 @@ jobs:
           version: 11.17.0
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: '22.22.2'
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Test (Linux, sandboxed Electron with a virtual display)
@@ -78,3 +78,8 @@ jobs:
       - name: Test
         if: runner.os != 'Linux'
         run: pnpm test:desktop
+      - name: Frontend unit tests
+        run: pnpm test:frontend
+      - name: macOS isolated Electron frontend acceptance
+        if: runner.os == 'macOS'
+        run: pnpm test:desktop-e2e

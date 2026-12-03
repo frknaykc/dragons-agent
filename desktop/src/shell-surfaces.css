@@ -1,0 +1,14 @@
+/* Shell chrome stays continuous; only secondary navigation is inset. Width and
+   placement remain owned by the layout grid and its existing resize handles. */
+:root .desktop-app { --shell-outer: var(--color-background); --shell-inner: var(--color-surface); }
+:root .desktop-app :is(.window-titlebar, .navigation-rail, .workspace .status-bar) {
+  background-color: var(--shell-outer);
+  border: 0;
+}
+:root .desktop-app :is(.workspace .workspace-sidebar, .library-page .library-sidebar, .settings-page .settings-sidebar) {
+  background-color: var(--shell-inner);
+  border: 0;
+  border-radius: var(--radius-panel);
+  margin-block: var(--space-4);
+}
+.desktop-app :is(.workspace-sidebar .sidebar-section, .sidebar-destinations, .library-session-note) { border-top: 0; }

@@ -12,6 +12,8 @@ export type StructuralImage =
 export type StructuralSnapshot = { path: string; image: StructuralImage; directories: readonly Directory[] };
 export type StructuralMutation = { expected: StructuralSnapshot; desired: { bytes: Buffer | null; mode: number } };
 export type StructuralReceipt = { before: StructuralSnapshot; after: StructuralSnapshot };
+/** Typed inspection evidence only; does not change admission or mutation behavior. */
+export class StructuralCaptureLimitError extends Error {}
 export class StructuralMutationFailure extends Error {
   constructor(message: string, readonly completed: StructuralReceipt[], readonly uncertainPaths: string[]) {
     super(message);
@@ -82,6 +84,9 @@ export class CheckpointStructuralFs {
   }
   #descriptor(fd: CheckpointHandle, budget = STRUCTURAL_MAX_FILE): StructuralImage & { kind: "present" } {
     const start = checkpointIo.stat(fd);
+    if (start.isFile() && start.nlink === 1 && Number.isSafeInteger(start.size) && (start.size > STRUCTURAL_MAX_FILE || start.size > budget)) {
+      throw new StructuralCaptureLimitError("Checkpoint bounded regular-file image limit exceeded or hardlink refused.");
+    }
     if (!start.isFile() || start.nlink !== 1 || !Number.isSafeInteger(start.size) || start.size < 0
       || start.size > STRUCTURAL_MAX_FILE || start.size > budget) throw new Error("Checkpoint bounded regular-file image limit exceeded or hardlink refused.");
     const bytes = Buffer.alloc(start.size);

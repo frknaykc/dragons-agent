@@ -1,6 +1,8 @@
 # Platform test planı — CLI/TUI öncelikli sınırlı hedefler
 
-## CT05 ayrı aday — 2026-10-26
+## Tarihsel CT05 ayrı aday — 2026-10-26
+
+Bu sonuçlar yalnız aşağıdaki kaynak commit'ine aittir; güncel birleşmiş sürümün veya macOS yayın kapısının kabulü değildir.
 
 `ci/terminal-ct05` dalının kapsamı, güvenlik bağımlılık düzeltmesi ve kaynak kimliği [aday kabul kaydındadır](terminal-delivery-scope.md). İlk 24 yola Windows paket lisansı CRLF doğrulama onarımı ve regresyon dosyası eklendi: toplam **26 yol**. Son `pnpm release:check` **1523 toplam / 1517 başarılı / 0 hata / 6 skip**, typecheck/build/kurulu paket PASS; izole Mac PTY **10/10 + shared 10/10**, production audit temiz.
 
@@ -9,7 +11,7 @@
 ## Takvim ve kaynak sınırı
 
 - **Güncel kullanıcı kararı (2026-10-23):** Önce kullanılabilir CLI ve mevcut TUI, sonra Desktop/Web geliştirmesi. İlk hedef Node.js paketiyle macOS arm64, Windows x64 ve Ubuntu LTS/glibc x64; bütün mimariler/dağıtımlar/OS sürümleri veya bütün roadmap fazları ilk teslimat şartı değildir. Bu karar 2026-10-15 tarihli “önce tüm fazlar Mac CLI/Desktop, Windows/Linux Mac yayınından sonra” sırasının yerine geçer; tarihsel test sonuçlarını değiştirmez.
-- **Altyapı:** GitHub Actions'ta `macos-15` (arm64), `windows-2022` (x64), `ubuntu-24.04` (x64); Node 22/pnpm 11.17.0. OS ve mimari runtime'da doğrulanır. Etiketler GitHub'ın [runner tanımları](https://github.com/actions/runner-images#available-images) ile eşlenmiştir; `-latest` kaymasına dayanılmaz. CLI/TUI + ortak runtime ve Desktop/Web ayrı işlerde çalışır; `pnpm test` tüm testleri korur. Terminal işi ayrıca global typecheck ve izole kurulu Node paket kontrolü çalıştırır. Derleme/tip denetimi henüz ürünlere bölünmüş değildir.
+- **Altyapı:** GitHub Actions'ta `macos-15` (arm64), `windows-2022` (x64), `ubuntu-24.04` (x64); güncel yapılandırma Node 22.22.2/pnpm 11.17.0 kullanır. Bu pin, yukarıdaki tarihsel CT05 koşularının runtime sürümünü veya güncel kaynak için platform kabulünü değiştirmez. OS ve mimari runtime'da doğrulanır. Etiketler GitHub'ın [runner tanımları](https://github.com/actions/runner-images#available-images) ile eşlenmiştir; `-latest` kaymasına dayanılmaz. CLI/TUI + ortak runtime ve Desktop/Web ayrı işlerde çalışır; `pnpm test` tüm testleri korur. Terminal işi ayrıca global typecheck ve izole kurulu Node paket kontrolü çalıştırır. Derleme/tip denetimi henüz ürünlere bölünmüş değildir.
 - **Kanıt sınırı:** CI runner'ı gerçek kullanıcı terminali, tüketici Windows sürümleri, canlı provider veya native credential store kabulü değildir. Elde bulunan Mac'teki izinli terminal deneyimi ayrıca kaydedilir. Windows/Linux gerçek terminal veya cihaz kanıtı yoksa açıkça belirtilir; yeni bir laboratuvar kurulması ilk hedefin önkoşulu değildir. Intel Mac, Windows/Linux ARM64, Alpine/musl ve diğer dağıtımlar sonraki kapsamdır. Uzak CI henüz bu değişiklikle çalıştırılmadı.
 - **Ayrı teslimatlar:** Desktop installer/imza/notarizasyon/M78 üretim aktivasyonu ve kişisel browser, ses, Computer Use kabulleri ilk terminal teslimatına dahil değildir. Bu alanların testleri ve güvenlik kapıları korunur; başarısız Desktop işi görünür kalır, `continue-on-error` ile gizlenmez. Ortak runtime/güvenlik/paket kusuru terminal kapısını da engeller. Tam `release:check` sonucu, scoped terminal sonucu ve gerçek cihaz kabulü ayrı raporlanır.
 - Aşağıdaki erken keşif/VM kayıtları tarihsel kanıttır; eski gelecek hedefleri yeni laboratuvar kurma veya durdurulmuş uzak testleri yeniden başlatma talimatı değildir.

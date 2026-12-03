@@ -1,5 +1,7 @@
 # CT05 — Terminal teslim kapsamı ve aday kabulü
 
+> **Tarihsel kayıt:** Aşağıdaki test, audit ve platform sonuçları yalnız belirtilen 2026-10-26 adayına aittir. Güncel birleşmiş sürümün doğrulaması veya yayın kabulü değildir; dönemin merge/yayın durumu da tarihsel olarak korunur.
+
 ## Ayrı aday — 2026-10-26
 
 Kullanıcı ayrı aday doğrulaması, ayrı dal commit/push ve CI takibini onayladı. Dal: `ci/terminal-ct05`; taban: `470aa97313db3dcbaa68e8f5c1deae53e02cbc4c`. Main merge, tag, sürüm değişikliği veya yayın yok. İlk aday 24 yol; aşağıda açıklanan Windows paket kapısı onarımıyla toplam **26 yol**. Asıl karma çalışma ağacı korunur. Aşağıdaki ilk kapsam incelemesi ve CT03/CT04 belgeleri tarihsel kayıttır, aday sonucu değildir.

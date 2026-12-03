@@ -4,7 +4,26 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { verifyDesktopDmg } from '../../scripts/verify-desktop-dmg.mjs';
-import { runOutcome } from '../acceptance/desktop-acceptance.mjs';
+import { requestDesktopQuit, runOutcome } from '../acceptance/desktop-acceptance.mjs';
+
+for (const platform of ['darwin', 'win32', 'linux']) {
+  test(`packaged graceful quit uses the production ${platform} lifecycle`, () => {
+    const signals = [], messages = [];
+    const child = { kill(signal) { signals.push(signal); return true; } };
+    const socket = { send(message) { messages.push(JSON.parse(message)); } };
+    requestDesktopQuit(child, socket, 17, platform);
+    assert.deepEqual(signals, platform === 'darwin' ? ['SIGTERM'] : []);
+    assert.deepEqual(messages, platform === 'darwin' ? [] : [{ id: 17, method: 'Page.close' }]);
+  });
+}
+
+test('packaged macOS quit rejects a signal delivery failure without forced fallback', () => {
+  const signals = [];
+  const child = { kill(signal) { signals.push(signal); return false; } };
+  const socket = { send() { assert.fail('Must not substitute window close for quit'); } };
+  assert.throws(() => requestDesktopQuit(child, socket, 1, 'darwin'), /not delivered/);
+  assert.deepEqual(signals, ['SIGTERM']);
+});
 
 for (const kind of ['failure', 'cancel']) {
   test(`M77 streamed sentinel followed by ${kind} is not successful completion`, async () => {

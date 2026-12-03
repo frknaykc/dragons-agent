@@ -1,5 +1,6 @@
 // Exercise the packaged Desktop renderer -> trusted host -> separate Local worker without real credentials.
 import assert from 'node:assert/strict';
+import { requestDesktopQuit } from '../tests/acceptance/desktop-acceptance.mjs';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, mkdir, readFile, realpath, rm } from 'node:fs/promises';
@@ -79,7 +80,7 @@ try {
     let page;
     for (let attempt = 0; attempt < 100; attempt++) {
       const pages = await (await fetch(new URL('/json/list', debuggerUrl.replace(/^ws:/, 'http:')), { signal: AbortSignal.timeout(2000) })).json();
-      page = pages.find((entry) => entry.type === 'page' && entry.url.endsWith('/desktop/index.html'));
+      page = pages.find((entry) => entry.type === 'page' && entry.url.split('#', 1)[0].endsWith('/desktop/ui/index.html'));
       if (page) break;
       await new Promise((done) => setTimeout(done, 100));
     }
@@ -104,7 +105,7 @@ try {
   }
   async function quitDesktop() {
     const exited = once(child, 'exit', { signal: AbortSignal.timeout(5000) });
-    socket.send(JSON.stringify({ id: ++sequence, method: 'Page.close' }));
+    requestDesktopQuit(child, socket, ++sequence);
     const [code, signal] = await exited;
     assert.equal(code, 0);
     assert.equal(signal, null);

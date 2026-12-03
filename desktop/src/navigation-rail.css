@@ -1,0 +1,26 @@
+.desktop-app { display: grid; grid-template-columns: 52px minmax(0, 1fr); grid-template-rows: 44px minmax(0, 1fr); }
+.navigation-rail { justify-content: flex-start; max-width: none; grid-column: 1; grid-row: 2; display: flex; flex-direction: column; align-items: center; min-height: 0; padding: var(--space-10) var(--space-6); border-right: var(--border-width) var(--border-style) var(--color-border); background: var(--color-background); }
+.rail-brand { display: grid; place-items: center; flex: 0 0 30px; margin-bottom: var(--space-10); color: var(--color-accent-ink); }
+.rail-brand img { width: 22px; height: 22px; object-fit: contain; }
+.navigation-rail > div:has(> .rail-destinations) { min-height: 0; overflow-y: auto; scrollbar-width: none; }
+.rail-destinations { justify-content: flex-start; display: flex; flex-direction: column; gap: var(--space-6); width: 100%; overflow-y: auto; scrollbar-width: none; }
+.rail-button { flex-shrink: 0; }
+.rail-profile { position: relative; margin-top: auto; padding-top: var(--space-14); flex-shrink: 0; }
+.rail-profile > button { position: relative; }
+.rail-profile .profile-initial { position: absolute; bottom: calc(-1 * var(--space-2)); right: calc(-1 * var(--space-3)); }
+.profile-popover { max-width: calc(100vw - var(--space-32)); }
+.profile-popover .profile-strip { flex-wrap: wrap; }
+.profile-popover .profile-chips { flex-wrap: wrap; }
+.profile-popover > button { margin-top: var(--space-12); gap: var(--space-8); }
+.workspace-route, .preferences-route { grid-column: 2; grid-row: 2; min-width: 0; min-height: 0; }
+.desktop-app .no-secondary-sidebar .workspace { grid-template-columns: minmax(0, 1fr); }
+.desktop-app .no-secondary-sidebar .workspace-sidebar { display: none; }
+.desktop-app .no-secondary-sidebar .workspace-body { display: flex; grid-column: 1; }
+
+.terminal-page { display: grid; gap: var(--space-16); }
+@media (max-height: 640px) {
+  .rail-brand { flex-basis: 24px; margin-bottom: var(--space-6); }
+  .rail-destinations { gap: var(--space-3); }
+  .rail-profile { padding-top: var(--space-8); }
+}
+

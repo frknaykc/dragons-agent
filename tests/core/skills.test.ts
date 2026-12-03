@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,9 +11,11 @@ import { main, parseCliCommand } from "../../dist/cli.js";
 import { createCodexAgentModel } from "../../dist/provider/codex.js";
 import { createOpenAIAgentModel } from "../../dist/provider/openai.js";
 import { createSessionStore } from "../../dist/session-store.js";
+import { listSkillLearningInventory } from "../../dist/skill-learning-inventory.js";
 import {
   DEFAULT_MAX_ACTIVE_SKILLS_CHARS,
   DEFAULT_MAX_SKILL_BODY_CHARS,
+  activateProjectSkill,
   activateSkill,
   createSkillsContext,
   deactivateSkill,
@@ -62,6 +65,29 @@ test("M24 discovers only valid Dragons-owned SKILL.md files and rejects unsafe e
   }
 });
 
+test("only exact UTF-8 skill revisions enter the learning inventory or active context", async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "dragons-skill-revision-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const user = join(workspace, "user");
+  const project = join(workspace, ".dragons", "skills");
+  const prefix = Buffer.from("---\nname: Fixture\ndescription: Fixture guidance.\n---\nÇalışma ");
+  const valid = Buffer.concat([prefix, Buffer.from("\uFFFD\n")]);
+  const files = [user, project].map(root => join(root, "note", "SKILL.md"));
+  for (const root of [user, project]) await mkdir(join(root, "note"), { recursive: true });
+  for (const path of files) await writeFile(path, valid);
+  const refs = await activateProjectSkill(workspace, await activateSkill(user, [], "note"), "note");
+  const digest = createHash("sha256").update(valid).digest("hex");
+  assert.deepEqual(refs.map(ref => ref.digest), [digest, digest]);
+  assert.equal((await createSkillsContext(user, refs, workspace)).skills.length, 2);
+
+  // Both malformed sequences previously decoded to the valid document's replacement character.
+  for (const [index, path] of files.entries()) await writeFile(path, Buffer.concat([prefix, Buffer.from([0xfe + index, 10])]));
+  assert.deepEqual((await createSkillsContext(user, refs, workspace)).skills, []);
+  assert.deepEqual(await listSkillLearningInventory(user, workspace), []);
+  await assert.rejects(activateSkill(user, [], "note"), /utf-?8/i);
+  await assert.rejects(activateProjectSkill(workspace, [], "note"), /utf-?8/i);
+});
+
 test("M24 activation is explicit, ordered, and persists only id digest order references", async () => {
   const root = await mkdtemp(join(tmpdir(), "dragons-skills-"));
   try {
@@ -90,10 +116,10 @@ test("M24 bounds active skill context with explicit truncation markers", async (
   const root = await mkdtemp(join(tmpdir(), "dragons-skills-"));
   try {
     await writeSkill(root, "large", "x".repeat(DEFAULT_MAX_SKILL_BODY_CHARS + 100));
-    await writeSkill(root, "later", "y".repeat(DEFAULT_MAX_ACTIVE_SKILLS_CHARS));
-    await writeSkill(root, "third", "z".repeat(DEFAULT_MAX_ACTIVE_SKILLS_CHARS));
-    await writeSkill(root, "fourth", "q".repeat(DEFAULT_MAX_ACTIVE_SKILLS_CHARS));
-    await writeSkill(root, "fifth", "r".repeat(DEFAULT_MAX_ACTIVE_SKILLS_CHARS));
+    await writeSkill(root, "later", "y".repeat(DEFAULT_MAX_SKILL_BODY_CHARS + 100));
+    await writeSkill(root, "third", "z".repeat(DEFAULT_MAX_SKILL_BODY_CHARS + 100));
+    await writeSkill(root, "fourth", "q".repeat(DEFAULT_MAX_SKILL_BODY_CHARS + 100));
+    await writeSkill(root, "fifth", "r".repeat(DEFAULT_MAX_SKILL_BODY_CHARS + 100));
     let active: SkillReference[] = [];
     active = await activateSkill(root, active, "large");
     active = await activateSkill(root, active, "later");

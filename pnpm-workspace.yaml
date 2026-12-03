@@ -2,3 +2,9 @@ allowBuilds:
   electron-winstaller: false
 minimumReleaseAgeExclude:
   - openai@7.9.0
+overrides:
+  # Compatible security backports retained by nested packaging-tool resolutions.
+  brace-expansion@1.1.18: 1.1.22
+  brace-expansion@2.1.4: 2.1.8
+  fast-uri@3.1.7: 3.1.9
+  tar@7.5.22: 7.5.24

@@ -87,7 +87,7 @@ async function scenario(executable, mode) {
       const page = await until(async () => {
         assert.equal(ended, false);
         const pages = await (await fetch(new URL('/json/list', origin), { signal: AbortSignal.timeout(2000) })).json();
-        return pages.find((p) => p.type === 'page' && p.url.endsWith('/desktop/index.html'));
+        return pages.find((p) => p.type === 'page' && p.url.split('#', 1)[0].endsWith('/desktop/ui/index.html'));
       });
       socket = new WebSocket(page.webSocketDebuggerUrl);
       await once(socket, 'open', { signal: AbortSignal.timeout(5000) });

@@ -6,7 +6,8 @@ import type {
   AgentUsage,
   ToolCall,
 } from "../agent.js";
-import { formatAdvisoryContextForInstructions } from "../advisory-context.js";
+import { assembleAdvisoryContextForInstructions } from "../advisory-context.js";
+import { dispatchWithSkillContext } from "../skill-context-inclusion.js";
 import { retryProviderRequest } from "../retry.js";
 import type { AgentTool } from "../tools.js";
 import {
@@ -270,7 +271,8 @@ export function createAnthropicAgentModel(options: AnthropicAgentModelOptions = 
           nextMessages.splice(0, nextMessages.length, { role: "user", content: request.task });
         }
 
-        const instructions = formatAdvisoryContextForInstructions(request);
+        const assembly = assembleAdvisoryContextForInstructions(request);
+        const instructions = assembly.text;
         const body: Record<string, unknown> = {
           model,
           max_tokens: maxTokens,
@@ -283,7 +285,7 @@ export function createAnthropicAgentModel(options: AnthropicAgentModelOptions = 
         try {
           response = await retryProviderRequest(async () => {
             failure.beginAttempt();
-            const candidate = await fetchImpl(baseUrl, {
+            const candidate = await dispatchWithSkillContext(request, assembly, () => fetchImpl(baseUrl, {
               method: "POST",
               headers: {
                 "x-api-key": apiKey,
@@ -293,7 +295,7 @@ export function createAnthropicAgentModel(options: AnthropicAgentModelOptions = 
               },
               body: JSON.stringify(body),
               signal: request.signal,
-            });
+            }));
             if (!candidate.ok) failure.httpFailure(candidate.status, candidate.headers.get("retry-after"));
             const kind = classifyProviderHttpFailure(candidate.status);
             if (kind === "rate_limit" || kind === "transient") {
@@ -316,6 +318,8 @@ export function createAnthropicAgentModel(options: AnthropicAgentModelOptions = 
         let responseId = "";
         let text = "";
         let inputTokens: number | undefined;
+        let cacheWrite: number | undefined;
+        let cacheRead: number | undefined;
         let outputTokens: number | undefined;
         let stopReason: string | undefined;
         let stopped = false;
@@ -335,7 +339,11 @@ export function createAnthropicAgentModel(options: AnthropicAgentModelOptions = 
               const message = event.message;
               if (!isRecord(message) || !boundedNonEmptyString(message.id)) throw providerCompatibilityError("anthropic", "malformed_response");
               responseId = message.id;
-              inputTokens = usageNumber(isRecord(message.usage) ? message.usage.input_tokens : undefined);
+              if (isRecord(message.usage)) {
+                inputTokens = usageNumber(message.usage.input_tokens);
+                cacheWrite = usageNumber(message.usage.cache_creation_input_tokens);
+                cacheRead = usageNumber(message.usage.cache_read_input_tokens);
+              }
               messageStarted = true;
               return;
             }
@@ -414,7 +422,12 @@ export function createAnthropicAgentModel(options: AnthropicAgentModelOptions = 
         messages.splice(0, messages.length, ...persistedMessages);
         hasUncommittedRestoredConversation = false;
         lastToolCalls = toolCalls;
+        // Anthropic reports uncached input, cache creation, cache reads and cumulative output separately.
+        // Omitted cache counters are not proven zero; keep partial components without claiming a total.
+        const total = inputTokens !== undefined && cacheWrite !== undefined && cacheRead !== undefined && outputTokens !== undefined
+          ? usageNumber(inputTokens + cacheWrite + cacheRead + outputTokens) : undefined;
         const usage: AgentUsage = {
+          ...(total === undefined ? {} : { totalTokens: total }),
           ...(inputTokens === undefined ? {} : { inputTokens }),
           ...(outputTokens === undefined ? {} : { outputTokens }),
         };

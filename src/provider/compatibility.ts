@@ -101,7 +101,7 @@ export function providerCompatibilityMessage(provider: string, kind: ProviderCom
   const label = providerLabel(provider);
   const suffix = status === undefined ? "" : ` (HTTP ${status})`;
   if (kind === "authentication") return provider === "chatgpt"
-    ? `${label} authentication failed. Run dragons auth login --provider chatgpt or verify the configured API key.${suffix}`
+    ? `${label} authentication failed. Sign in again with /login chatgpt in Dragons or run dragons auth login --provider chatgpt in a terminal.${suffix}`
     : `${label} authentication failed. Verify the configured API key.${suffix}`;
   if (kind === "entitlement") return `${label} account or workspace is not entitled to this request. Review the selected account and model.${suffix}`;
   if (kind === "model_unavailable") return `${label} model is unavailable or not entitled. Select a supported configured model and try again.${suffix}`;

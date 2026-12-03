@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { readdir } from 'node:fs/promises';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
-import { relative, sep } from 'node:path';
+import { tmpdir } from 'node:os';
+import { join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // Explicit recursive discovery works identically on POSIX and Windows Node 22.
@@ -53,10 +54,20 @@ if (args.includes('--list')) {
   console.log(JSON.stringify({ suite, compiled: paths(compiled), scripts: paths(scripts) }, null, 2));
 } else {
   console.log(`TEST_DISCOVERY suite=${suite} compiled=${compiled.length} scripts=${scripts.length}`);
-  const child = spawn(process.execPath, ['--test', ...compiled, ...scripts], { stdio: 'inherit' });
-  child.once('error', (error) => { throw error; });
-  child.once('close', (code, signal) => {
-    if (signal) { console.error(`Test runner terminated by ${signal}`); process.exitCode = 1; }
-    else process.exitCode = code ?? 1;
-  });
+  const homes = await mkdtemp(join(tmpdir(), 'dragons-test-homes-'));
+  try {
+    const preload = new URL('./test-worker-home.mjs', import.meta.url).href;
+    const child = spawn(process.execPath, ['--import', preload, '--test', ...compiled, ...scripts], {
+      stdio: 'inherit', env: { ...process.env, DRAGONS_TEST_HOMES: homes },
+    });
+    process.exitCode = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', (code, signal) => {
+        if (signal) console.error(`Test runner terminated by ${signal}`);
+        resolve(code ?? 1);
+      });
+    });
+  } finally {
+    await rm(homes, { recursive: true, force: true });
+  }
 }

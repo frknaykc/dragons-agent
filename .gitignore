@@ -3,6 +3,9 @@ dist/
 .test-build/
 native/checkpoint-win32/build/
 desktop-artifacts/
+desktop/ui/
+playwright-report/
+test-results/
 .env
 .env.*
 !.env.example

@@ -7,7 +7,7 @@ import test from "node:test";
 import type { AgentModel } from "../../dist/agent.js";
 import { CronScheduler } from "../../dist/cron-scheduler.js";
 import { createFileCronTaskStore, cronWorkspaceDirectory } from "../../dist/cron-store.js";
-import { createDesktopCronService } from "../../dist/desktop/cron-service.js";
+import { createDesktopCronService, type DesktopCronService } from "../../dist/desktop/cron-service.js";
 
 test("Desktop cron binds the active workspace, runs due READ work, and closes idempotently", async () => {
   const root = await mkdtemp(join(tmpdir(), "dragons-desktop-cron-"));
@@ -40,10 +40,35 @@ test("Desktop cron binds the active workspace, runs due READ work, and closes id
     assert.match(await service.command({ action: "status" }), /read-only result/);
     assert.match(await service.command({ action: "list" }), new RegExp(due.id));
     assert.doesNotMatch(await service.command({ action: "list" }), /Other/);
+    assert.deepEqual(await service.list(), [{ id: due.id, state: "finished", kind: "once" }]);
+    assert.doesNotMatch(JSON.stringify(await service.list()), /Read status|Other|workspace/);
     assert.equal((await store.load(due.id))?.state, "finished");
     await service.close();
     await service.close();
     await assert.rejects(service.command({ action: "list" }), /closed/);
+    await assert.rejects(service.list(), /closed/);
+  } finally { await service?.close(); await rm(root, { recursive: true, force: true }); }
+});
+
+test("Desktop automation list caps metadata at 100 without exposing prompts", async () => {
+  const root = await mkdtemp(join(tmpdir(), "dragons-desktop-automation-"));
+  let service: DesktopCronService | undefined;
+  try {
+    const workspace = join(root, "workspace");
+    await mkdir(workspace);
+    const canonical = await realpath(workspace);
+    const cronRoot = join(root, "cron");
+    const store = createFileCronTaskStore(cronWorkspaceDirectory(cronRoot, canonical));
+    const creator = new CronScheduler({ store, run: async () => {}, now: () => new Date("2027-01-01T00:00:00.000Z") });
+    for (let index = 0; index < 101; index++) await creator.create({ workingDirectory: canonical,
+      prompt: `Private task ${index}`, schedule: { kind: "once", at: "2027-01-02T00:00:00.000Z" } });
+    service = await createDesktopCronService({ profileCronRoot: cronRoot, workingDirectory: workspace,
+      skillsDirectory: join(root, "skills"), createModel: () => { throw new Error("No task is due."); },
+      now: () => new Date("2027-01-01T00:00:00.000Z") });
+    const tasks = await service.list();
+    assert.equal(tasks.length, 100);
+    assert.deepEqual(Object.keys(tasks[0]!).sort(), ["id", "kind", "nextRunAt", "state"]);
+    assert.doesNotMatch(JSON.stringify(tasks), /Private task|workspace|cron/);
   } finally { await service?.close(); await rm(root, { recursive: true, force: true }); }
 });
 

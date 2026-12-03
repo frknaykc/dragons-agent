@@ -6,7 +6,8 @@ import type {
   AgentUsage,
   ToolCall,
 } from "../agent.js";
-import { formatAdvisoryContextForInstructions } from "../advisory-context.js";
+import { assembleAdvisoryContextForInstructions } from "../advisory-context.js";
+import { dispatchWithSkillContext } from "../skill-context-inclusion.js";
 import { classifyProviderError, retryProviderRequest } from "../retry.js";
 import type { AgentTool } from "../tools.js";
 import {
@@ -307,13 +308,14 @@ export function createGeminiAgentModel(options: GeminiAgentModelOptions = {}): A
           contents: nextContents,
           tools: [{ functionDeclarations: request.tools.map(toTool) }],
         };
-        const instructions = formatAdvisoryContextForInstructions(request);
+        const assembly = assembleAdvisoryContextForInstructions(request);
+        const instructions = assembly.text;
         if (instructions) body.systemInstruction = { parts: [{ text: instructions }] };
         let response: Response;
         try {
           response = await retryProviderRequest(async () => {
             failure.beginAttempt();
-            const candidate = await fetchImpl(endpointFor(baseUrl, model), {
+            const candidate = await dispatchWithSkillContext(request, assembly, () => fetchImpl(endpointFor(baseUrl, model), {
               method: "POST",
               headers: {
                 "x-goog-api-key": apiKey,
@@ -322,7 +324,7 @@ export function createGeminiAgentModel(options: GeminiAgentModelOptions = {}): A
               },
               body: JSON.stringify(body),
               signal: request.signal,
-            });
+            }));
             if (!candidate.ok) failure.httpFailure(candidate.status, candidate.headers.get("retry-after"));
             const kind = classifyProviderHttpFailure(candidate.status);
             if (kind === "rate_limit" || kind === "transient") {

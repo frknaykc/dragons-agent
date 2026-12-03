@@ -1,0 +1,37 @@
+@reference "./style.css";
+
+.profile-dialog.snapshot-dialog {
+  width: min(760px, calc(100vw - 32px));
+  max-height: calc(100dvh - 48px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.snapshot-dialog select { width: 100%; min-width: 0; }
+.snapshot-dialog pre {
+  max-height: 280px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: var(--space-12);
+  background: var(--color-background);
+  border: var(--border-width) var(--border-style) var(--color-border);
+  border-radius: var(--radius-md);
+  user-select: text;
+}
+.snapshot-dialog dl { display: grid; grid-template-columns: minmax(110px, 1fr) minmax(0, 2fr); gap: var(--space-6) var(--space-12); }
+.snapshot-dialog dd { margin: 0; }
+.snapshot-dialog .snapshot-consent { display: flex; align-items: flex-start; gap: var(--space-8); margin-block: var(--space-16); }
+.snapshot-outcome {
+  position: fixed;
+  right: var(--space-16);
+  bottom: var(--space-16);
+  z-index: var(--layer-toast);
+  width: min(360px, calc(100vw - var(--space-32)));
+  padding: var(--space-12);
+  background: var(--color-surface);
+  color: var(--color-foreground);
+  border: var(--border-width) var(--border-style) var(--color-border);
+  border-radius: var(--radius-lg);
+}
+.snapshot-dialog :focus-visible, .snapshot-outcome :focus-visible { outline: var(--focus-width) solid var(--color-ring); outline-offset: var(--focus-offset); }
+@media (width <= theme(--breakpoint-phone)) { .snapshot-dialog dl { grid-template-columns: minmax(0, 1fr); } }

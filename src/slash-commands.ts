@@ -13,7 +13,7 @@ export type SlashCommandHelp = {
  */
 export const SLASH_COMMANDS: readonly SlashCommandHelp[] = [
   { group: "Session", name: "/new", aliases: ["/reset"], usage: "/new", description: "Start a new session." },
-  { group: "Session", name: "/clear", usage: "/clear", description: "Clear the current conversation." },
+  { group: "Session", name: "/clear", usage: "/clear", description: "Clear conversation (TUI: display only); imported snapshot remains. Use /new without imported context." },
   { group: "Session", name: "/sessions", usage: "/sessions", description: "List saved sessions." },
   { group: "Session", name: "/resume", usage: "/resume <id>", description: "Resume a saved session." },
   { group: "Session", name: "/worktree", usage: "/worktree <create|select> <name>", description: "Create or select an isolated Git worktree; Desktop requires reopen to switch." },
@@ -30,7 +30,7 @@ export const SLASH_COMMANDS: readonly SlashCommandHelp[] = [
   { group: "Info", name: "/help", usage: "/help [filter]", description: "Show available commands." },
   { group: "Tools", name: "/checkpoint", usage: "/checkpoint [list|diff <id> [--page <n>] [path]]", description: "Inspect exact session-only file snapshots; follow next page; JSON-quote whitespace paths." },
   { group: "Tools", name: "/rollback", usage: "/rollback <id> [path]", description: "Restore selected checkpoint files after WRITE approval; refuse external-edit conflicts." },
-  { group: "Tools", name: "/skills", usage: "/skills <subcommand>", description: "Manage active skills." },
+  { group: "Tools", name: "/skills", usage: "/skills <subcommand>", description: "Manage active skills. CLI/TUI: learning status|usage|suggestions|enable|disable|reset or review|dismiss|archive <suggestion-key>. Hub: hub list or hub show|install|update|remove bundled <id> <version>; mutations need preview confirmation or exact --sha256 and --yes (update also --expected-version/--expected-sha256)." },
   { group: "Tools", name: "/memory", usage: "/memory <subcommand>", description: "Manage advisory memory." },
   { group: "Tools", name: "/plan", usage: "/plan <subcommand>", description: "Manage the session plan." },
   { group: "Tools", name: "/mcp", usage: "/mcp <subcommand>", description: "Manage MCP connections." },

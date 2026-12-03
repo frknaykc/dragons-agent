@@ -4,7 +4,7 @@ import type { ChatGPTAuthService } from "../provider/codex-auth.js";
 import type { DragonsProfileStore } from "../profiles.js";
 import type { SessionStore } from "../session-store.js";
 
-export type TuiLocalCommandContext = { requestSecret?: SecretPrompt; notice(text: string): void; signal: AbortSignal; session?: { id?: string; provider: string; model: string } };
+export type TuiLocalCommandContext = { requestSecret?: SecretPrompt; confirm?: () => Promise<boolean>; notice(text: string): void; signal: AbortSignal; session?: { id?: string; provider: string; model: string } };
 /** Explicit trusted-host injection. Never constructed from remote runtime metadata. */
 export type TuiLocalCommands = {
   names: readonly string[];
@@ -26,20 +26,24 @@ export function createTuiLocalCommands(options: {
   auth: Pick<ChatGPTAuthService, "login" | "status" | "logout">;
   profiles: DragonsProfileStore;
   sessions: SessionStore;
-  skills?: (command: string, sessionId: string, signal: AbortSignal) => Promise<string>;
+  skills?: (command: string, sessionId: string, signal: AbortSignal, presentation: Pick<TuiLocalCommandContext, "confirm" | "notice">) => Promise<string>;
+  plugins?: (command: string, sessionId: string, signal: AbortSignal, presentation: Pick<TuiLocalCommandContext, "confirm" | "notice">) => Promise<void>;
   /** Routes service output only while login is active. */
   reasoning?: (provider: string, model: string, level?: string) => Promise<string>;
   authNotices?: (notice?: (text: string) => void, signal?: AbortSignal) => void;
 }): TuiLocalCommands {
   return {
-    names: [...(options.skills ? ["/skills"] : []), ...(options.reasoning ? ["/reasoning"] : []), "/login", "/logout", "/auth", "/profile", "/sessions"],
+    names: [...(options.plugins ? ["/plugins"] : []), ...(options.skills ? ["/skills"] : []), ...(options.reasoning ? ["/reasoning"] : []), "/login", "/logout", "/auth", "/profile", "/sessions"],
     async execute(command, context) {
       const [name, ...args] = command.split(/\s+/);
       if (context.signal.aborted) return;
-      if (name === "/skills" && options.skills) {
+      if (name === "/plugins" && options.plugins) {
         if (!context.session?.id) { context.notice("Create a session first."); return; }
-        const text = await options.skills(command, context.session.id, context.signal);
-        if (!context.signal.aborted) context.notice(text);
+        await options.plugins(command, context.session.id, context.signal, context);
+      } else if (name === "/skills" && options.skills) {
+        if (!context.session?.id) { context.notice("Create a session first."); return; }
+        const text = await options.skills(command, context.session.id, context.signal, context);
+        if (!context.signal.aborted && text) context.notice(text);
       } else if (name === "/reasoning" && options.reasoning) {
         if (!context.session) { context.notice("Create a session first."); return; }
         if (args.length > 1) { context.notice("Usage: /reasoning [default|level]"); return; }
@@ -98,7 +102,7 @@ export function createTuiLocalCommands(options: {
           notice = `${provider}: ${stored ? "API key stored in profile OS credential storage" : "No API key stored in profile OS credential storage"}. Provider access and environment credentials not checked.`;
         } else {
           const status = await options.auth.status();
-          notice = status.authenticated ? "ChatGPT Subscription: signed in." : "ChatGPT Subscription: not signed in. Run /login chatgpt.";
+          notice = status.authenticated ? "ChatGPT Subscription: stored sign-in found. Provider access has not been checked." : "ChatGPT Subscription: not signed in. Run /login chatgpt.";
         }
         if (!context.signal.aborted) context.notice(notice);
       } else if (name === "/profile") {

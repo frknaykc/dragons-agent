@@ -5,7 +5,8 @@ import type {
   AgentTextDeltaHandler,
   ToolCall,
 } from "../agent.js";
-import { formatAdvisoryContextForInstructions } from "../advisory-context.js";
+import { assembleAdvisoryContextForInstructions } from "../advisory-context.js";
+import { dispatchWithSkillContext } from "../skill-context-inclusion.js";
 import type { AgentTool } from "../tools.js";
 import type { CodexCredentials } from "./codex-auth.js";
 import { retryProviderRequest } from "../retry.js";
@@ -18,9 +19,11 @@ import {
   type ProviderCompatibilityKind,
 } from "./compatibility.js";
 
-import { openAIReasoning, type ReasoningLevel } from "./reasoning.js";
+import { openAIReasoning, validateReasoning, type ReasoningLevel } from "./reasoning.js";
+import { discoveredReasoning, type DiscoverModels } from "./model-discovery.js";
+import { codexModelScope, CODEX_RESPONSES_BASE_URL } from "./codex-models.js";
 
-export const CODEX_RESPONSES_BASE_URL = "https://chatgpt.com/backend-api/codex";
+export { CODEX_RESPONSES_BASE_URL } from "./codex-models.js";
 export const DEFAULT_CODEX_MODEL = "gpt-5.6-terra";
 export const CODEX_ADAPTER_COMPATIBILITY_VERSION = "2026-09";
 const DEFAULT_INSTRUCTIONS = "You are Dragons Agent. Use the supplied tools when needed to complete the user's task.";
@@ -46,6 +49,7 @@ export type CodexStreamDiagnostic = {
 
 export type CodexAgentModelOptions = {
   reasoning?: ReasoningLevel;
+  discoverModels?: DiscoverModels;
   credentials: CodexCredentialsResolver;
   fetchImpl?: typeof fetch;
   model?: string;
@@ -271,7 +275,7 @@ export function createCodexAgentModel(options: CodexAgentModelOptions): AgentMod
   const fetchImpl = options.fetchImpl ?? fetch;
   const baseUrl = (options.baseUrl ?? CODEX_RESPONSES_BASE_URL).replace(/\/$/, "");
   const model = options.model ?? DEFAULT_CODEX_MODEL;
-  const reasoning = openAIReasoning(model, options.reasoning);
+  const staticReasoning = options.discoverModels ? undefined : openAIReasoning(model, options.reasoning);
   const instructions = options.instructions ?? DEFAULT_INSTRUCTIONS;
   const conversation: CodexInputItem[] = [];
   let lastToolCalls: ToolCall[] = [];
@@ -281,6 +285,16 @@ export function createCodexAgentModel(options: CodexAgentModelOptions): AgentMod
     async respond(request: AgentRequest, onTextDelta?: AgentTextDeltaHandler): Promise<AgentResponse> {
       const failure = new ProviderRequestFailureBoundary();
       try {
+        request.signal?.throwIfAborted();
+        const credentials = await options.credentials.getValidCredentials();
+        request.signal?.throwIfAborted();
+        let reasoning = staticReasoning;
+        if (options.discoverModels && options.reasoning !== undefined) {
+          const snapshot = await options.discoverModels({ signal: request.signal });
+          request.signal?.throwIfAborted();
+          if (snapshot.source === "stale" || snapshot.scope !== codexModelScope(credentials)) throw new Error("Account model reasoning could not be verified. Refresh models or select default effort.");
+          reasoning = { effort: validateReasoning(discoveredReasoning(snapshot), model, options.reasoning) };
+        }
         let resumed = false;
         if (!initialized) {
           const savedConversation = restoredConversation(request.continuationState);
@@ -320,7 +334,6 @@ export function createCodexAgentModel(options: CodexAgentModelOptions): AgentMod
         const boundedConversation = compactConversation(conversation, request.contextBudgetChars ?? DEFAULT_CONTEXT_BUDGET_CHARS);
         conversation.splice(0, conversation.length, ...boundedConversation);
 
-        const credentials = await options.credentials.getValidCredentials();
         const headers: Record<string, string> = {
           Authorization: `Bearer ${credentials.accessToken}`,
           Accept: "text/event-stream",
@@ -330,17 +343,18 @@ export function createCodexAgentModel(options: CodexAgentModelOptions): AgentMod
         };
         if (credentials.accountId) headers["ChatGPT-Account-ID"] = credentials.accountId;
 
+        const assembly = assembleAdvisoryContextForInstructions(request);
         let response: Response;
         try {
           response = await retryProviderRequest(async () => {
             failure.beginAttempt();
-            const candidate = await fetchImpl(`${baseUrl}/responses`, {
+            const candidate = await dispatchWithSkillContext(request, assembly, () => fetchImpl(`${baseUrl}/responses`, {
               method: "POST",
               headers,
               body: JSON.stringify({
                 model,
                 ...(reasoning ? { reasoning } : {}),
-                instructions: [instructions, formatAdvisoryContextForInstructions(request)]
+                instructions: [instructions, assembly.text]
                   .filter((value): value is string => Boolean(value))
                   .join("\n\n"),
                 input: conversation,
@@ -352,7 +366,7 @@ export function createCodexAgentModel(options: CodexAgentModelOptions): AgentMod
                 stream: true,
               }),
               signal: request.signal,
-            });
+            }));
             if (!candidate.ok) failure.httpFailure(candidate.status, candidate.headers.get("retry-after"));
             // No response body has been processed yet, so retries here cannot replay tools.
             if (candidate.status === 429 || candidate.status === 408 || candidate.status === 409 || candidate.status === 425 || candidate.status >= 500) {
@@ -382,6 +396,7 @@ export function createCodexAgentModel(options: CodexAgentModelOptions): AgentMod
         failure.streamStarted();
 
         let text = "";
+        let totalTokens: number | undefined;
         let responseId = "";
         const toolCalls: ToolCall[] = [];
         const completedCallIds = new Set<string>();
@@ -421,6 +436,9 @@ export function createCodexAgentModel(options: CodexAgentModelOptions): AgentMod
               if (!completed || typeof completed !== "object" || Array.isArray(completed)
                 || typeof (completed as Record<string, unknown>).id !== "string") { trace("critical"); throw providerCompatibilityError("chatgpt", "malformed_response"); }
               responseId = (completed as Record<string, unknown>).id as string;
+              const usage = (completed as Record<string, unknown>).usage;
+              const total = usage && typeof usage === "object" ? (usage as Record<string, unknown>).total_tokens : undefined;
+              if (typeof total === "number" && Number.isSafeInteger(total) && total >= 0) totalTokens = total;
               trace("handled");
               return;
             }
@@ -453,6 +471,7 @@ export function createCodexAgentModel(options: CodexAgentModelOptions): AgentMod
         return {
           responseId,
           text,
+          ...(totalTokens === undefined ? {} : { usage: { totalTokens } }),
           textWasStreamed: true,
           toolCalls,
           continuationState: continuationState(compactConversation(conversation, request.contextBudgetChars ?? DEFAULT_CONTEXT_BUDGET_CHARS)),

@@ -32,6 +32,13 @@ try {
   const result = await bridge.request({ type: 'slash', content: '/moa confirm SHARE' });
   assert.equal(result.ok, true);
   assert.match(JSON.stringify(result), /combined fixture answer/);
+  stage = 'candidate-failure';
+  const second = await bridge.request({ type: 'slash', content: '/moa duo local openai-api --aggregate local -- Check candidate failure' });
+  assert.ok(second.ok && JSON.stringify(second.value).includes('SHARE'));
+  const failed = await bridge.request({ type: 'slash', content: '/moa confirm SHARE' });
+  assert.ok(!failed.ok && failed.error.code === 'RUNTIME_ERROR');
+  const replay = await bridge.request({ type: 'slash', content: '/moa confirm SHARE' });
+  assert.ok(replay.ok && JSON.stringify(replay.value).includes('not pending'));
   console.log('PACKAGED_MIXTURE_SYNTHESIS=pass');
 } catch {
   console.log(`PACKAGED_MIXTURE_SYNTHESIS=failed stage=${stage}`);

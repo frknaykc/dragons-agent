@@ -1,0 +1,9 @@
+.skills-tabs { display: flex; gap: var(--space-8); flex-wrap: wrap; max-width: 1200px; margin-inline: auto; padding: var(--space-16) var(--space-16) 0; }
+.hub-panel, .hub-dialog { --text: var(--color-foreground); --border: var(--color-border); --surface: var(--color-surface); --accent: var(--color-signal); --error: var(--color-error); }
+.hub-card { padding-inline: var(--space-12); overflow-wrap: anywhere; }
+.hub-pin { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-6) var(--space-12); font-size: var(--text-body); }
+.hub-pin dd { margin: 0; overflow-wrap: anywhere; }
+.hub-panel .hub-pin dt { color: var(--color-muted-foreground); opacity: 1; }
+.hub-panel.knowledge-panel p, .hub-dialog.knowledge-panel p { opacity: 1; }
+.hub-dialog { width: min(38rem, calc(100vw - var(--space-32))); }
+.hub-dialog h3 { margin-top: var(--space-16); font-size: var(--text-label); }

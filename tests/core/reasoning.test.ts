@@ -18,7 +18,11 @@ import { createProviderRegistry } from "../../dist/provider/registry.js";
 import { slashChoices } from "../../dist/slash-choices.js";
 
 const credentials = { getValidCredentials: async () => ({ accessToken: "fixture-token", refreshToken: "fixture-refresh", expiresAt: "2099-01-01T00:00:00.000Z", tokenType: "Bearer" as const }) };
-const registry = () => createBuiltInProviderRegistry({ chatgptAuth: { credentials }, apiKeyAuth: false });
+const registry = () => createBuiltInProviderRegistry({ chatgptAuth: { credentials }, apiKeyAuth: false,
+  chatgptDiscoveryFetch: async () => Response.json({ models: Object.entries(OPENAI_REASONING_MODELS).map(([slug, levels]) => ({
+    slug, display_name: slug, visibility: "list", supported_reasoning_levels: levels.map((effort) => ({ effort })),
+  })) }),
+});
 
 test("reasoning capabilities use exact model IDs and reject unsupported max/ultra", async () => {
   const providers = registry();
@@ -39,18 +43,24 @@ test("reasoning capabilities use exact model IDs and reject unsupported max/ultr
   await assert.rejects(providers.reasoning("chatgpt", "gpt-5.4", "ultra"), /unsupported/);
 });
 
-test("reasoning config rejects malformed, unbounded and stale capability values", () => {
+test("reasoning config rejects malformed/unbounded values; dynamic capabilities are checked asynchronously", async () => {
   for (const value of [[], null, { unknown: {} }, { chatgpt: { "gpt-5.4": "ultra" } }, { chatgpt: { "bad model": "high" } }, { chatgpt: JSON.parse('{"__proto__":"high"}') }, { chatgpt: Object.fromEntries(Array.from({ length: 129 }, (_, i) => [`m${i}`, "high"])) }]) {
     assert.throws(() => parseReasoningPreferences(value, registry().ids()));
   }
   const providers = registry();
-  for (const reasoning of [{ chatgpt: { "gpt-5.4": "max" as const } }, { anthropic: { "gpt-5.4": "high" as const } }, { chatgpt: { unknown: "high" as const } }]) assert.throws(() => providers.configureReasoning(parseReasoningPreferences(reasoning, providers.ids())), /unsupported/);
+  for (const reasoning of [{ "openai-api": { "gpt-5.4": "max" as const } }, { anthropic: { "gpt-5.4": "high" as const } }]) assert.throws(() => providers.configureReasoning(parseReasoningPreferences(reasoning, providers.ids())), /unsupported/);
+  for (const model of ["gpt-5.4", "unknown"]) {
+    providers.configureReasoning({ chatgpt: { [model]: "max" } });
+    await assert.rejects(providers.createModel("chatgpt", { model }).respond({ task: "fixture", tools: [], toolOutputs: [] }), /unsupported/);
+  }
 });
 
 test("reasoning choices expose only active model capabilities", () => {
   const providers = registry().list();
-  const choices = slashChoices("/reasoning ", ["/reasoning"], providers, "chatgpt", "gpt-5.4").map((choice) => choice.value);
+  const choices = slashChoices("/reasoning ", ["/reasoning"], providers, "openai-api", "gpt-5.4").map((choice) => choice.value);
   assert.deepEqual(choices, ["default", "none", "low", "medium", "high", "xhigh"].map((level) => `/reasoning ${level}`));
+  // Synchronous completion must not present embedded API capabilities as account-verified.
+  assert.deepEqual(slashChoices("/reasoning ", ["/reasoning"], providers, "chatgpt", "gpt-5.4"), []);
   assert.deepEqual(slashChoices("/reasoning ", ["/reasoning"], providers, "chatgpt", "unknown"), []);
   assert.deepEqual(slashChoices("/reasoning ", ["/reasoning"], providers, "anthropic", "gpt-5.4"), []);
 });
@@ -114,7 +124,9 @@ for (const id of ["openai-api", "chatgpt"]) {
       await providers.createModel(id, { model: "gpt-5.4", reasoning: "none" }).respond({ task: "fixture", tools: [], toolOutputs: [] });
       assert.deepEqual(bodies.map((body) => body.reasoning), [{ effort: "high" }, undefined, { effort: "none" }]);
       assert.ok(bodies.every((body) => body.model === "gpt-5.4"));
-      for (const effort of ["max", "ultra"]) assert.throws(() => providers.createModel(id, { model: "gpt-5.4", reasoning: effort as ReasoningLevel }), /unsupported/);
+      assert.throws(() => providers.createModel(id, { model: "gpt-5.4", reasoning: "ultra" as ReasoningLevel }), /unsupported/);
+      if (id === "chatgpt") await assert.rejects(providers.createModel(id, { model: "gpt-5.4", reasoning: "max" }).respond({ task: "fixture", tools: [], toolOutputs: [] }), /unsupported/);
+      else assert.throws(() => providers.createModel(id, { model: "gpt-5.4", reasoning: "max" }), /unsupported/);
       assert.equal(bodies.length, 3);
     } finally {
       globalThis.fetch = originalFetch;
@@ -140,9 +152,9 @@ test("CLI composition loads saved profile reasoning before creating its provider
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test("desktop reasoning completion and selection use host-owned active model", async () => {
+for (const provider of ["openai-api", "chatgpt"]) test(`desktop ${provider} reasoning completion and selection use host-owned active model`, async () => {
   const providers = registry();
-  const session = { id: "12345678-1234-1234-1234-123456789012", provider: "chatgpt", model: "gpt-5.4" };
+  const session = { id: "12345678-1234-1234-1234-123456789012", provider, model: "gpt-5.4" };
   const runtime = { providers: () => providers.list(), createSession: async () => session, status: async () => ({ session }), dispose: async () => {} } as unknown as DragonsRuntime;
   const local = { reasoning: providers.reasoning.bind(providers), close: async () => {} } as DesktopLocalControls;
   const bridge = new DesktopBridge(runtime, () => {}, local);
@@ -151,10 +163,10 @@ test("desktop reasoning completion and selection use host-owned active model", a
     const choices = await bridge.request({ type: "choices", content: "/reasoning ", provider: "anthropic" });
     assert.equal(choices.ok, true);
     if (!choices.ok) return;
-    assert.deepEqual((choices.value as { value: string }[]).map((choice) => choice.value), ["default", "none", "low", "medium", "high", "xhigh"].map((level) => `/reasoning ${level}`));
+    assert.deepEqual((choices.value as { value: string }[]).map((choice) => choice.value), provider === "chatgpt" ? [] : ["default", "none", "low", "medium", "high", "xhigh"].map((level) => `/reasoning ${level}`));
     const reply = await bridge.request({ type: "slash", content: "/reasoning high" });
     assert.equal(reply.ok, true);
-    assert.match(await providers.reasoning("chatgpt", "gpt-5.4"), /Reasoning: high/);
+    assert.match(await providers.reasoning(provider, "gpt-5.4"), /Reasoning: high/);
   } finally { await bridge.close(); }
 });
 

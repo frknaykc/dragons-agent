@@ -102,7 +102,14 @@ export function createDragonsProfileStore(options: ConfigPathOptions & { configP
 
   return {
     async active(): Promise<string> {
-      await ensureOwnedDirectory(root);
+      // Selecting a profile for a read-only management command must not initialize storage.
+      try {
+        const entry = await lstat(root);
+        if (!entry.isDirectory() || entry.isSymbolicLink()) throw new Error("Dragons profile directory must be a real directory, not a symlink.");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return DEFAULT_DRAGONS_PROFILE;
+        throw error;
+      }
       return readActiveProfile(activePath);
     },
     async list(): Promise<string[]> {

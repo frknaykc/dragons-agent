@@ -44,6 +44,16 @@ async function readRecord(path: string): Promise<CronTask | undefined> {
 
 /** App-owned, single-writer storage. A leftover lock after a crash requires explicit operator recovery. */
 export function createFileCronTaskStore(directory: string): CronTaskStore {
+  // Readers must not race this store's atomic replacement: even lstat can observe
+  // the unlinked old inode (nlink=0). Keep external-file checks strict and queue
+  // all public operations; internal reads below already run inside the queue.
+  let operations: Promise<unknown> = Promise.resolve();
+  function serialized<T>(operation: () => Promise<T>): Promise<T> {
+    const result = operations.then(operation);
+    operations = result.catch(() => {});
+    return result;
+  }
+
   async function locked<T>(operation: () => Promise<T>): Promise<T> {
     await directoryReady(directory, true);
     const lockPath = join(directory, ".cron-store.lock");
@@ -79,10 +89,11 @@ export function createFileCronTaskStore(directory: string): CronTaskStore {
   }
 
   return {
-    list, load,
+    list: () => serialized(list),
+    load: (id) => serialized(() => load(id)),
     async save(task, expectedRevision) {
       validateCronTask(task);
-      return locked(async () => {
+      return serialized(() => locked(async () => {
         const path = join(directory, `${task.id}.json`);
         const existing = await load(task.id);
         if (existing ? expectedRevision !== existing.revision : expectedRevision !== undefined) throw new Error("Cron task changed before save.");
@@ -95,16 +106,16 @@ export function createFileCronTaskStore(directory: string): CronTaskStore {
           await rename(temporary, path);
         } finally { await rm(temporary, { force: true }); }
         return next;
-      });
+      }));
     },
     async delete(id, expectedRevision) {
       if (!ID.test(id)) return false;
-      return locked(async () => {
+      return serialized(() => locked(async () => {
         const existing = await load(id);
         if (!existing || existing.revision !== expectedRevision) return false;
         await rm(join(directory, `${id}.json`));
         return true;
-      });
+      }));
     },
   };
 }

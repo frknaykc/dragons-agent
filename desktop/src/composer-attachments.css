@@ -1,0 +1,12 @@
+.attachment-dialog form { display: grid; gap: var(--space-16); margin-top: var(--space-18); }
+.attachment-dialog input { width: 100%; }
+.attachment-browser { border: var(--border-width) var(--border-style) var(--color-border); border-radius: var(--radius-sm); padding: var(--space-10); min-width: 0; }
+.attachment-browser-heading { display: flex; align-items: center; gap: var(--space-8); }
+.attachment-browser-heading > span { flex: 1; overflow-wrap: anywhere; color: var(--color-muted-foreground); }
+.attachment-entry-list { display: grid; gap: var(--space-3); max-height: 220px; overflow: auto; margin-top: var(--space-8); }
+.attachment-entry-list [data-slot="button"] { display: flex; align-items: center; justify-content: flex-start; gap: var(--space-8); min-width: 0; text-align: start; white-space: normal; }
+.attachment-entry-list span { overflow-wrap: anywhere; min-width: 0; }
+.attachment-dialog footer { display: flex; justify-content: flex-end; gap: var(--space-8); }
+.selection-import { display: grid; gap: var(--space-12); }
+.selection-import label { display: grid; gap: var(--space-4); }
+.selection-import textarea { width: 100%; resize: vertical; max-height: 35vh; }

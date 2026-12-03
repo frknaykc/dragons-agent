@@ -6,7 +6,7 @@ Thanks for improving Dragons Agent. This is an early-stage project; focused, wel
 
 Requirements:
 
-- Node.js 22 or newer
+- Node.js matching `^22.22.2 || ^24.15.0 || >=26.0.0`; CI uses the minimum 22.x version, 22.22.2. See README for dependency requirements versus tested acceptance.
 - pnpm (the repository declares the supported pnpm version)
 
 ```sh

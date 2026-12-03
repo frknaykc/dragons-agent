@@ -1,3 +1,4 @@
+import { controllerScreen } from "../fixtures/controller-screen.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -52,23 +53,30 @@ for (const product of ["CLI", "Desktop"] as const) supportedCheckpointTest(`${pr
     const element = (id: string): any => {
       if (!nodes.has(id)) nodes.set(id, { textContent: "", value: "", disabled: false, hidden: true, children: [],
         setAttribute() {}, focus() {}, append(n: any) { this.children.push(n); }, replaceChildren() { this.children = []; },
+        dispatchEvent(event: Event) {
+          if (id === "approval" && event.type === "dragons:renew-approval-controls") { nodes.delete("allow"); nodes.delete("deny"); }
+        },
         get childElementCount() { return this.children.length; } });
       return nodes.get(id);
     };
+    const { screen, chat } = controllerScreen(element);
     const context = vm.createContext({ document: { getElementById: element, createElement: () => element(`node-${nodes.size}`) },
-      window: { addEventListener() {}, dragons: { events: () => new Promise(() => {}), request: async () => ({ ok: true, value: [] }) } }, setTimeout, Error, Promise });
+      window: { dragonsWorkspace: screen, dragonsPresentation: { ...chat, event(event: { type: string; mutationWarning?: string }) {
+        if (event.type === "tool_activity" && event.mutationWarning) visible = event.mutationWarning;
+      } }, addEventListener() {}, dragons: { events: () => new Promise(() => {}), request: async () => ({ ok: true, value: [] }) } }, setTimeout, Error, Promise, Event });
     vm.runInContext(await readFile(new URL("../../desktop/renderer.js", import.meta.url), "utf8"), context);
     const providers = createProviderRegistry([{ id: "fixture", label: "Fixture", defaultModel: "fixture", credentialRequirement: "none",
       capabilities: { streaming: false, toolCalls: true, toolResultContinuation: true, usageMetadata: false }, createModel: model }]);
     const runtime = await createDragonsRuntime({ workingDirectory: root, providerRegistry: providers, tools,
       sessionStore: createSessionStore(join(root, "sessions"), { providerIds: providers.ids() }), memoryDirectory: join(root, "memory"), skillsDirectory: join(root, "skills") });
     t.after(() => runtime.dispose());
-    let done!: () => void;
-    const finished = new Promise<void>(resolve => { done = resolve; });
+    let done!: () => void, fail!: (error: unknown) => void;
+    const finished = new Promise<void>((resolve, reject) => { done = resolve; fail = reject; });
     const bridge = new DesktopBridge(runtime, event => {
-      vm.runInContext(`receive(${JSON.stringify(event)})`, context);
-      if (event.type === "approval_requested") void bridge.request({ type: "approve", sessionId: event.sessionId, runId: event.runId, approvalId: event.approvalId, decision: "allow_once" });
-      if (event.type === "run_completed" || event.type === "run_failed") done();
+      try { vm.runInContext(`receive(${JSON.stringify(event)})`, context); } catch (error) { fail(error); return; }
+      if (event.type === "approval_requested") void bridge.request({ type: "approve", sessionId: event.sessionId, runId: event.runId, approvalId: event.approvalId, decision: "allow_once" }).then(result => { if (!result.ok) fail(new Error("Fixture approval rejected")); }, fail);
+      if (event.type === "run_completed") done();
+      if (event.type === "run_failed" || event.type === "run_cancelled") fail(new Error(event.type));
     });
     t.after(() => bridge.close());
     const created = await bridge.request({ type: "create", provider: "fixture" });
@@ -77,7 +85,6 @@ for (const product of ["CLI", "Desktop"] as const) supportedCheckpointTest(`${pr
     vm.runInContext(`session=${JSON.stringify(created.value)};controls();`, context);
     assert.equal((await bridge.request({ type: "send", content: "write" })).ok, true);
     await finished;
-    visible = element("activity").textContent;
   }
   assert.equal(injected, true);
   assert.match(await readFile(join(root, "affected.txt"), "utf8"), /^PART/);

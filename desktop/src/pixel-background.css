@@ -1,0 +1,12 @@
+/* Negative stacking stays inside the surface: never over prose, controls or portals. */
+.pixel-surface { position: relative; isolation: isolate; }
+.pixel-background { position: absolute; inset: 0; width: 100%; height: 100%; z-index: var(--layer-decoration); pointer-events: none; opacity: .3; }
+.workspace.pixel-surface:not(.workspace-page):has(.chat-empty) > .pixel-background { opacity: .75; }
+:root[data-appearance-mode="light"] .workspace.pixel-surface:not(.workspace-page):has(.chat-empty) > .pixel-background { opacity: .55; }
+/* Preserve theme surfaces for sidebars, messages, forms, cards and dialogs. */
+:root[data-appearance-theme] .workspace.pixel-surface :is(.conversation, #messages, .composer-dock, .inspector.workspace-page-content) { background-color: transparent; }
+/* These surfaces normally sit directly on the opaque page. */
+:root[data-appearance-theme] .pixel-surface :is(.library-sidebar, .status-bar) { background-color: var(--color-background); }
+@media (forced-colors: active) {
+  .workspace > .pixel-background { display: none; }
+}

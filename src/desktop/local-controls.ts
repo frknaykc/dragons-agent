@@ -1,9 +1,10 @@
 import { isApiKeyProvider, type ApiKeyAuth } from "../provider/api-key-auth.js";
 import { setTimeout } from "node:timers/promises";
-import { createChatGPTAuthService, type ChatGPTAuthService, type ChatGPTAuthServiceOptions } from "../provider/codex-auth.js";
-import type { DragonsProfileStore } from "../profiles.js";
+import { CODEX_DEVICE_AUTH_URL, createChatGPTAuthService, type ChatGPTAuthService, type ChatGPTAuthServiceOptions } from "../provider/codex-auth.js";
+import { isSafeProfileName, type DragonsProfileStore } from "../profiles.js";
 import type { SessionStore } from "../session-store.js";
-import type { DesktopLocalControls } from "./bridge.js";
+import { listProjectSkills, listSkills } from "../skills.js";
+import type { DesktopLocalControls, DesktopSessionSummary, DesktopSkillSummary } from "./bridge.js";
 
 /** Host-only dependencies. Neither credential objects nor resolved paths cross IPC. */
 export function createDesktopLocalControls(options: {
@@ -12,6 +13,7 @@ export function createDesktopLocalControls(options: {
   profileName: string;
   sessions: SessionStore;
   workingDirectory: string;
+  skillsDirectory?: string;
   authOptions: ChatGPTAuthServiceOptions;
   createAuth?: (options: ChatGPTAuthServiceOptions) => ChatGPTAuthService;
 }): { controls: DesktopLocalControls; auth: ChatGPTAuthService } {
@@ -22,10 +24,15 @@ export function createDesktopLocalControls(options: {
   let notice = "";
   let ready: (() => void) | undefined;
   let closed = false;
+  const skillsDirectory = options.skillsDirectory;
   const auth = (options.createAuth ?? createChatGPTAuthService)({
     ...options.authOptions,
-    // No browser capability is supplied to the renderer. The fixed device URL is displayed.
-    openBrowser: () => false,
+    // Host-owned fixed navigation only; no renderer URL or general browser capability.
+    openBrowser: (url) => {
+      if (closed || !controller || controller.signal.aborted || url !== CODEX_DEVICE_AUTH_URL) return false;
+      try { return options.authOptions.openBrowser?.(CODEX_DEVICE_AUTH_URL) ?? false; }
+      catch { return false; } // Keep the displayed manual instructions usable if the OS launcher fails.
+    },
     write: (text) => {
       // Only the device challenge is public; never forward arbitrary auth-service output.
       const code = /^Code:\n([A-Za-z0-9-]{1,32})\n\n$/.exec(text);
@@ -75,6 +82,27 @@ export function createDesktopLocalControls(options: {
       const sessions = (await options.sessions.list()).filter((session) => session.workingDirectory === options.workingDirectory);
       return sessions.slice(0, 100).map((session) => `${session.id} · ${session.provider} · ${session.updatedAt}`).join("\n") || "No saved sessions in this workspace.";
     },
+    async sessionList(): Promise<DesktopSessionSummary[]> {
+      if (closed) throw new Error("Closed");
+      const sessions = await options.sessions.list();
+      if (closed) throw new Error("Closed");
+      return sessions.filter((session) => session.workingDirectory === options.workingDirectory
+        && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(session.id)
+        && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/.test(session.provider)
+        && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(session.updatedAt))
+        .slice(0, 100).map(({ id, provider, updatedAt }) => ({ id, provider, updatedAt }));
+    },
+    ...(skillsDirectory ? {
+      async skillList(): Promise<DesktopSkillSummary[]> {
+        if (closed) throw new Error("Closed");
+        const [user, project] = await Promise.all([
+          listSkills(skillsDirectory, { scope: "USER", maximumSkills: 100, maximumEntries: 256, maximumBodyCharacters: 12_000, maximumFileBytes: 16_384 }),
+          listProjectSkills(options.workingDirectory),
+        ]);
+        if (closed) throw new Error("Closed");
+        return [...user, ...project].slice(0, 100).map(({ id, scope }) => ({ id, scope }));
+      },
+    } : {}),
     async auth(provider = "chatgpt") {
       if (isApiKeyProvider(provider) && options.apiKeyAuth) {
         const stored = Boolean(await options.apiKeyAuth.credentials(provider));
@@ -82,17 +110,25 @@ export function createDesktopLocalControls(options: {
       }
       if (provider !== "chatgpt") return "This provider has no supported stored login.";
       const status = await auth.status();
-      return login ? notice || "Sign-in pending. Run /auth or /logout to cancel." : status.authenticated ? "Signed in to ChatGPT Subscription." : notice || "Not signed in.";
+      return login ? notice || "Sign-in pending. Run /auth or /logout to cancel." : status.authenticated ? "ChatGPT Subscription: stored sign-in found. Provider access has not been checked." : notice || "Not signed in.";
     },
+    isLoginPending: () => login !== undefined,
     async login() {
       if (closed) throw new Error("Closed");
       if (login) return notice || "Sign-in pending. Run /auth or /logout to cancel.";
       controller = new AbortController();
       notice = "";
+      let completionNotice = "";
       const started = new Promise<void>((resolve) => { ready = resolve; });
-      login = Promise.resolve().then(() => auth.login({ signal: controller!.signal })).then(() => { notice = "Signed in to ChatGPT Subscription."; }, () => { notice = "Sign-in cancelled or failed. Run /login to retry."; }).finally(() => { login = undefined; ready?.(); ready = undefined; });
+      // Keep completed success out of status: the stored sign-in may later be removed externally.
+      login = Promise.resolve().then(() => auth.login({ signal: controller!.signal })).then(() => {
+        notice = "";
+        completionNotice = "Signed in to ChatGPT Subscription.";
+      }, () => {
+        notice = completionNotice = "Sign-in cancelled or failed. Run /login to retry.";
+      }).finally(() => { login = undefined; ready?.(); ready = undefined; });
       await started;
-      return notice;
+      return notice || completionNotice;
     },
     async logout(provider = "chatgpt") {
       if (isApiKeyProvider(provider)) {
@@ -104,6 +140,15 @@ export function createDesktopLocalControls(options: {
       await stopLogin(); await auth.logout(); return "Signed out of ChatGPT Subscription.";
     },
     async profiles() { return `Current desktop profile: ${options.profileName}\n${(await options.profiles.list()).slice(0, 100).join("\n")}`; },
+    async profileList() {
+      if (closed) throw new Error("Closed");
+      const available = (await options.profiles.list()).filter(isSafeProfileName);
+      if (closed) throw new Error("Closed");
+      if (!isSafeProfileName(options.profileName) || !available.includes(options.profileName)) throw new Error("Profile unavailable");
+      const names = available.slice(0, 100);
+      if (!names.includes(options.profileName)) names[99] = options.profileName;
+      return { current: options.profileName, names };
+    },
     async createProfile(name) { const profile = await options.profiles.create(name); return `Profile created: ${profile.name}`; },
     async selectProfile(name) { await options.profiles.select(name); },
     async close() { closed = true; secretController.abort(); await Promise.allSettled([secretLogin, stopLogin()]); },

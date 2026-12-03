@@ -1,0 +1,22 @@
+.management-panel { padding: var(--space-16); display: grid; align-content: start; gap: var(--space-14); overflow: auto; height: 100%; min-height: 0; }
+.management-panel header, .management-panel nav, .management-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-8); }
+.management-panel header h2 { flex: 1; margin: 0; }
+.management-panel form { display: grid; gap: var(--space-12); max-width: 680px; }
+.management-panel textarea { width: 100%; resize: vertical; min-height: 60px; padding: var(--space-8); }
+.management-panel p { color: var(--color-muted-foreground); line-height: var(--leading-relaxed); }
+.bot-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(185px, 1fr)); gap: var(--space-10); }
+.bot-card { display: grid; height: 100%; white-space: normal; gap: var(--space-8); text-align: left; padding: var(--space-12); }
+.bot-card strong { font-weight: var(--weight-medium); }
+.bot-card small { display: flex; gap: var(--space-5); align-items: center; overflow-wrap: anywhere; }
+.session-detail-panel p { color: var(--color-muted-foreground); line-height: var(--leading-normal); }
+.session-metadata-dialog form { display: grid; gap: var(--space-12); margin-bottom: var(--space-12); }
+.session-detail-panel { padding: var(--space-12) var(--space-16); font-size: var(--text-body); }
+.session-detail-panel h2 { font-size: var(--text-label); }
+.session-detail-panel h3 { font-size: var(--text-body); }
+.session-detail-panel li { margin: var(--space-6) 0; overflow-wrap: anywhere; }
+.composer-select { display: flex; flex-direction: row; gap: var(--space-4); align-items: center; font-size: var(--text-micro); color: var(--color-muted-foreground); }
+.composer-select select { width: auto; max-width: 150px; }
+.workspace-sidebar, .inspector { position: relative; }
+.composer-context { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-5); padding: 0 0 var(--space-6); font-size: var(--text-micro); color: var(--color-muted-foreground); }
+.composer-context > span { max-width: 100%; overflow-wrap: anywhere; border: var(--border-width) var(--border-style) var(--color-border); background: var(--color-surface); border-radius: var(--radius-xs); padding: var(--space-3) var(--space-6); }
+.composer-context button { margin-left: var(--space-5); }

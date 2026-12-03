@@ -4,6 +4,7 @@ import test from "node:test";
 import { runAgent, type AgentEvent } from "../../dist/agent.js";
 import { createCodexAgentModel } from "../../dist/provider/codex.js";
 import type { AgentTool } from "../../dist/tools.js";
+import { singleToolEvents } from "../fixtures/single-tool-events.js";
 
 function sse(events: object[]): Response {
   const body = `${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`;
@@ -69,7 +70,7 @@ test("subscription provider tool calls remain subject to Dragons WRITE authoriza
 
   assert.equal(executions, 0);
   assert.equal(result.finalText, "Write denied.");
-  assert.deepEqual(events.filter((event) => event.type === "authorization_completed"), [{
+  assert.deepEqual(singleToolEvents(events).filter((event) => event.type === "authorization_completed"), [{
     type: "authorization_completed",
     name: "write_file",
     operation: "WRITE",

@@ -1,3 +1,4 @@
+import { controllerScreen } from "../fixtures/controller-screen.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import vm from "node:vm";
@@ -54,10 +55,14 @@ test("real runtime → Desktop bridge preserves script A/B scope and denies unsa
   const labels: string[] = [];
   const nodes = new Map<string, any>();
   const element = (id: string): any => {
-    if (!nodes.has(id)) nodes.set(id, {textContent:"",value:"",disabled:false,hidden:true,children:[],setAttribute(){},focus(){},append(node:any){this.children.push(node);},replaceChildren(){this.children=[];},get childElementCount(){return this.children.length;}});
+    if (!nodes.has(id)) nodes.set(id, {textContent:"",value:"",disabled:false,hidden:true,children:[],setAttribute(){},focus(){},append(node:any){this.children.push(node);},replaceChildren(){this.children=[];},get childElementCount(){return this.children.length;},
+      dispatchEvent(event: Event) {
+        if (id === "approval" && event.type === "dragons:renew-approval-controls") { nodes.delete("allow"); nodes.delete("deny"); }
+      }});
     return nodes.get(id);
   };
-  const context = vm.createContext({document:{getElementById:element,createElement:()=>element(`generated-${nodes.size}`)},window:{addEventListener(){},dragons:{events:()=>new Promise(()=>{}),request:async()=>({ok:true,value:[]})}},setTimeout,Error,Promise,TextEncoder});
+  const { screen, chat } = controllerScreen(element);
+  const context = vm.createContext({document:{getElementById:element,createElement:()=>element(`generated-${nodes.size}`)},window:{dragonsWorkspace:screen,dragonsPresentation:chat,addEventListener(){},dragons:{events:()=>new Promise(()=>{}),request:async()=>({ok:true,value:[]})}},setTimeout,Error,Promise,TextEncoder,Event});
   vm.runInContext(await readFile(new URL("../../desktop/renderer.js",import.meta.url),"utf8"),context);
   await new Promise(resolve=>setImmediate(resolve));
   for (const args of [["/trusted/server-A.js"], ["/trusted/server-B.js"], ["--token", "fixture-secret"], ["x\u202ejs"], Array(8).fill("x".repeat(1000))]) {
@@ -65,11 +70,13 @@ test("real runtime → Desktop bridge preserves script A/B scope and denies unsa
     const unsafe = args.length > 1 || args[0]!.includes("\u202e");
     const providers = createProviderRegistry([{id:"fixture",label:"Fixture",defaultModel:"fixture",credentialRequirement:"none",capabilities:{streaming:true,toolCalls:true,toolResultContinuation:true,usageMetadata:false},createModel:()=>model(unsafe?/scope cannot be safely displayed/:/EXECUTE denied/)}]);
     const runtime = await createDragonsRuntime({workingDirectory:root,lsp:{...lsp,args},providerRegistry:providers,sessionStore:createSessionStore(join(root,"sessions"),{providerIds:providers.ids()}),memoryDirectory:join(root,"memory"),skillsDirectory:join(root,"skills")});
-    let complete!:()=>void; const finished = new Promise<void>(resolve=>{complete=resolve;});
+    let complete!:()=>void, fail!:(error: unknown)=>void;
+    const finished = new Promise<void>((resolve,reject)=>{complete=resolve;fail=reject;});
     const events: RuntimeEvent[] = []; const replies: Promise<unknown>[] = [];
     const bridge = new DesktopBridge(runtime,event=>{
       events.push(event);
-      vm.runInContext(`session={id:${JSON.stringify(event.sessionId)}};receive(${JSON.stringify(event)})`,context);
+      try { vm.runInContext(`session={id:${JSON.stringify(event.sessionId)}};receive(${JSON.stringify(event)})`,context); }
+      catch (error) { fail(error); return; }
       if(event.type==="approval_requested"&&event.toolName==="lsp_diagnostics_start") labels.push(element("approval-label").textContent);
       if(event.type==="approval_requested") replies.push(bridge.request({type:"approve",sessionId:event.sessionId,runId:event.runId,approvalId:event.approvalId,decision:event.operation==="WRITE"?"allow_once":"deny"}));
       if(["run_completed","run_failed","run_cancelled"].includes(event.type)) complete();

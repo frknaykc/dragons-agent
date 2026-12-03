@@ -3,8 +3,9 @@ import type { AgentModel } from "../agent.js";
 import { createApiKeyAuth, type ApiKeyAuth, type ApiKeyPoolAuth, type ApiKeyProvider } from "./api-key-auth.js";
 import { OPENAI_REASONING_MODELS } from "./reasoning.js";
 import { createChatGPTAuthService, type ChatGPTAuthService } from "./codex-auth.js";
+import { createCodexModelDiscovery } from "./codex-models.js";
 import { createCodexAgentModel, DEFAULT_CODEX_MODEL } from "./codex.js";
-import { createOpenAIAgentModel, DEFAULT_OPENAI_MODEL } from "./openai.js";
+import { createOpenAIAgentModel, DEFAULT_OPENAI_MODEL, openAIModelAcceptsImages } from "./openai.js";
 import { createAnthropicAgentModel, DEFAULT_ANTHROPIC_MODEL } from "./anthropic.js";
 import { createGeminiAgentModel, DEFAULT_GEMINI_MODEL } from "./gemini.js";
 import { createOpenRouterAgentModel, DEFAULT_OPENROUTER_MODEL } from "./openrouter.js";
@@ -18,8 +19,12 @@ export type BuiltInProviderRegistryOptions = {
   /** Credential-slot references selected before registry creation; secret values are never config data. */
   apiKeySlots?: Partial<Record<ApiKeyProvider, string>>;
   chatgptAuth?: Pick<ChatGPTAuthService, "credentials">;
+  /** Deterministic discovery transport injection; production uses fetch. */
+  chatgptDiscoveryFetch?: typeof fetch;
   /** Explicit endpoint configuration for the credential-free local runtime. */
   localEndpoint?: string;
+  /** Trusted Desktop live configuration; evaluated once for each new model instance. */
+  getLocalEndpoint?: () => string | undefined;
 };
 
 /** Registers built-in adapters without moving their wire protocols into the agent loop. */
@@ -29,14 +34,19 @@ export function createBuiltInProviderRegistry(options: BuiltInProviderRegistryOp
     throw new Error("Configured API-key slots require a slot-aware credential service.");
   }
   const selection = options.apiKeySlots === undefined ? undefined : { ...options.apiKeySlots };
-  const secured = (provider: ApiKeyProvider, factory: (key?: string) => AgentModel): AgentModel => {
+  let defaultChatGPTAuth: ChatGPTAuthService | undefined;
+  const chatgptCredentials = options.chatgptAuth?.credentials ?? {
+    getValidCredentials: () => (defaultChatGPTAuth ??= createChatGPTAuthService()).credentials.getValidCredentials(),
+  };
+  const discoverChatGPTModels = createCodexModelDiscovery(chatgptCredentials, { fetchImpl: options.chatgptDiscoveryFetch });
+  const secured = (provider: ApiKeyProvider, factory: (key?: string) => AgentModel, acceptsImageInput = false): AgentModel => {
     // A registry outlives runs. Pin credentials (and failures) only to this model.
     const auth = configuredAuth === false ? false : configuredAuth.forRun?.(selection) ?? configuredAuth;
     // Without a profile root there is no safe credential namespace to consult.
     // Preserve synchronous environment-key validation before local state setup.
     if (auth === false) return factory();
     let model: Promise<AgentModel> | undefined;
-    return { async respond(request, delta) {
+    return { ...(acceptsImageInput ? { acceptsImageInput: true as const } : {}), async respond(request, delta) {
       request.signal?.throwIfAborted();
       model ??= auth.credentials(provider).then(factory);
       const adapter = await model;
@@ -62,10 +72,11 @@ export function createBuiltInProviderRegistry(options: BuiltInProviderRegistryOp
         streaming: true,
         toolCalls: true,
         toolResultContinuation: true,
-        usageMetadata: false,
+        usageMetadata: true,
       },
       reasoningModels: OPENAI_REASONING_MODELS,
-      createModel: ({ model, reasoning }) => secured("openai-api", (key) => createOpenAIAgentModel(model ?? DEFAULT_OPENAI_MODEL, reasoning, key)),
+      createModel: ({ model, reasoning }) => secured("openai-api", (key) => createOpenAIAgentModel(model ?? DEFAULT_OPENAI_MODEL, reasoning, key),
+        openAIModelAcceptsImages(model ?? DEFAULT_OPENAI_MODEL)),
     },
     {
       id: "chatgpt",
@@ -77,12 +88,13 @@ export function createBuiltInProviderRegistry(options: BuiltInProviderRegistryOp
         streaming: true,
         toolCalls: true,
         toolResultContinuation: true,
-        usageMetadata: false,
+        usageMetadata: true,
       },
-      reasoningModels: OPENAI_REASONING_MODELS,
-      createModel: ({ model, write, reasoning }) => createCodexAgentModel({
+      discoverModels: discoverChatGPTModels,
+      createModel: ({ model, reasoning }) => createCodexAgentModel({
         reasoning,
-        credentials: options.chatgptAuth?.credentials ?? createChatGPTAuthService({ write }).credentials,
+        discoverModels: discoverChatGPTModels,
+        credentials: chatgptCredentials,
         model: model ?? DEFAULT_CODEX_MODEL,
       }),
     },
@@ -137,12 +149,13 @@ export function createBuiltInProviderRegistry(options: BuiltInProviderRegistryOp
         streaming: true,
         toolCalls: true,
         toolResultContinuation: true,
-        usageMetadata: false,
+        usageMetadata: true,
       },
-      createModel: ({ model }) => createLocalAgentModel({
-        model: model ?? DEFAULT_LOCAL_MODEL,
-        ...(options.localEndpoint === undefined ? {} : { baseUrl: options.localEndpoint }),
-      }),
+      createModel: ({ model }) => {
+        const endpoint = options.getLocalEndpoint ? options.getLocalEndpoint() : options.localEndpoint;
+        return createLocalAgentModel({ model: model ?? DEFAULT_LOCAL_MODEL,
+          ...(endpoint === undefined ? {} : { baseUrl: endpoint }) });
+      },
     },
   ]);
 }

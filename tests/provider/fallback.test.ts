@@ -3,6 +3,7 @@ import test from "node:test";
 import { runAgent, type AgentModel, type AgentRequest } from "../../dist/agent.js";
 import type { AgentTool } from "../../dist/tools.js";
 import { ProviderRequestFailureBoundary } from "../../dist/provider/compatibility.js";
+import { createFallbackModel } from "../../dist/provider/fallback.js";
 import { createProviderRegistry, type ProviderDescriptor } from "../../dist/provider/registry.js";
 
 function failure(status = 503, stream = false): Error {
@@ -24,6 +25,16 @@ function setup(respond: AgentModel["respond"], fallback: AgentModel["respond"] =
   return { registry, enable, calls: () => calls };
 }
 
+test("image-capable primary never falls back to a different provider after image submission", async () => {
+  const error = failure();
+  let created = 0;
+  const model = createFallbackModel({ acceptsImageInput: true, async respond() { throw error; } },
+    [{ provider: "target", model: "target-exact" }], () => { created++; return { async respond() { return answer; } }; }, async () => true);
+  assert.equal(model.acceptsImageInput, true);
+  await assert.rejects(model.respond({ task: "describe", image: { dataUrl: "data:image/png;base64,AA==" }, tools: [], toolOutputs: [] }), (e) => e === error);
+  assert.equal(created, 0);
+});
+
 test("registry fallback is default-off and requires host identity adoption even when opted in", async () => {
   const error = failure();
   const s = setup(async () => { throw error; });
@@ -44,7 +55,7 @@ for (const [name, error, streamDelta] of [
   assert.equal(s.calls(), 0);
 });
 
-for (const state of [{ conversationResponseId: "prior" }, { continuationState: {} }]) {
+for (const state of [{ conversationResponseId: "prior" }, { continuationState: {} }, { conversationPrefix: "quoted earlier messages" }]) {
   test(`registry denies existing continuation ${Object.keys(state)[0]}`, async () => {
     const error = failure();
     const s = setup(async () => { throw error; }); s.enable();

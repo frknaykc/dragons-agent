@@ -1,0 +1,7 @@
+.imported-history { flex: 0 0 auto; min-width: 0; max-width: 100%; max-height: 45vh; overflow: auto; margin: var(--space-12) var(--space-16); overflow-wrap: anywhere; }
+.imported-history :where([data-slot="card-content"], [data-slot="collapsible-content"]) > p { margin: var(--space-8) 0; }
+.imported-history [data-slot="collapsible-trigger"] { margin-top: var(--space-10); }
+.imported-history dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: var(--space-6) var(--space-12); }
+.imported-history dd { margin: 0; }
+.imported-history [data-slot="code-block-content"] { max-height: 240px; max-width: 100%; overflow: auto; }
+.chat-context-detail { margin: var(--space-4) var(--space-16); padding-block: var(--space-4); color: var(--color-muted-foreground); font-size: var(--text-body); }

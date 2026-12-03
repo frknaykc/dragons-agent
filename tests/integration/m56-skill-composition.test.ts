@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -91,6 +91,7 @@ test("M56 applies deterministic composition bounds and restores the same scoped 
     let observed: unknown;
     await main(["session", "resume", session.id], {
       workingDirectory: workspace,
+      configPath: join(await realpath(workspace), "fixture-profile", "config.json"),
       sessionDirectory: sessions,
       skillsDirectory: userRoot,
       input: Readable.from(["continue\n", "/exit\n"]),
@@ -114,6 +115,7 @@ test("M56 displays same-name active skills with explicit scopes", async () => {
     const output: string[] = [];
     await main([], {
       workingDirectory: workspace,
+      configPath: join(await realpath(workspace), "fixture-profile", "config.json"),
       sessionDirectory: sessions,
       skillsDirectory: userRoot,
       input: Readable.from(["/skills activate shared\n", "/skills activate project shared\n", "/skills\n", "/exit\n"]),

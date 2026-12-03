@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, symlink, writeFile, link, unlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile, link, unlink, lstat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -19,11 +19,12 @@ test("reviewed catalog installs, upgrades, activates trusted factory under autho
     const catalog = new ReviewedPluginCatalog(join(root, "plugins"));
     assert.deepEqual(catalog.list().map(({ version }) => version), ["1.0.0", "1.1.0"]);
     assert.deepEqual(await catalog.listInstalled(), []);
+    await assert.rejects(lstat(join(root, "plugins")), { code: "ENOENT" });
     assert.equal((await catalog.install("hello", "1.0.0")).version, "1.0.0");
-    await assert.rejects(catalog.install("hello", "1.1.0"), /EEXIST/);
+    await assert.rejects(catalog.install("hello", "1.1.0"), { code: "CONFLICT" });
     assert.equal((await catalog.update("hello", "1.1.0")).version, "1.1.0");
     assert.equal((await catalog.update("hello", "1.1.0")).version, "1.1.0");
-    await assert.rejects(catalog.update("hello", "1.0.0"), /cannot downgrade/);
+    await assert.rejects(catalog.update("hello", "1.0.0"), { code: "CONFLICT" });
     assert.deepEqual((await catalog.listInstalled()).map(({ version }) => version), ["1.1.0"]);
     const registry = new PluginRegistry();
     await catalog.activate("hello", registry);
@@ -45,7 +46,7 @@ test("reviewed catalog installs, upgrades, activates trusted factory under autho
     assert.equal(approvals, 1);
     await catalog.remove("hello");
     assert.deepEqual(await catalog.listInstalled(), []);
-    await assert.rejects(catalog.activate("hello", new PluginRegistry()), /ENOENT/);
+    await assert.rejects(catalog.activate("hello", new PluginRegistry()), { code: "CONFLICT" });
   });
 });
 
@@ -53,7 +54,7 @@ test("catalog refuses unknown, tampered, linked or foreign installs without dele
   await withRoot(async (root) => {
     const path = join(root, "plugins");
     const catalog = new ReviewedPluginCatalog(path);
-    await assert.rejects(catalog.install("../bad", "1.0.0"), /not in the reviewed catalog/);
+    await assert.rejects(catalog.install("../bad", "1.0.0"), { code: "NOT_FOUND" });
     await catalog.install("hello", "1.0.0");
     const file = join(path, "hello", "plugin.json");
     const original = await readFile(file);
@@ -65,18 +66,18 @@ test("catalog refuses unknown, tampered, linked or foreign installs without dele
     await writeFile(file, original);
     const extra = join(path, "hello", "user.txt");
     await writeFile(extra, "keep");
-    await assert.rejects(catalog.update("hello", "1.1.0"), /other files/);
-    await assert.rejects(catalog.remove("hello"), /other files/);
+    await assert.rejects(catalog.update("hello", "1.1.0"), { code: "MODIFIED_INSTALLATION" });
+    await assert.rejects(catalog.remove("hello"), { code: "MODIFIED_INSTALLATION" });
     assert.equal(await readFile(extra, "utf8"), "keep");
     await unlink(extra);
     const outside = join(root, "outside");
     await writeFile(outside, original);
     await unlink(file);
     await link(outside, file);
-    await assert.rejects(catalog.remove("hello"), /unlinked regular file/);
+    await assert.rejects(catalog.remove("hello"), { code: "CORRUPT_INSTALLATION" });
     await unlink(file);
     await symlink(outside, file);
-    await assert.rejects(catalog.update("hello", "1.1.0"), /unlinked regular file/);
+    await assert.rejects(catalog.update("hello", "1.1.0"), { code: "CORRUPT_INSTALLATION" });
     assert.deepEqual(await readFile(outside), original);
   });
 });
@@ -86,11 +87,12 @@ test("catalog refuses to adopt a symlinked installation directory", async () => 
     const path = join(root, "plugins");
     const catalog = new ReviewedPluginCatalog(path);
     await catalog.listInstalled();
+    await mkdir(path);
     const outside = join(root, "elsewhere");
     await writeFile(outside, "keep");
     await symlink(root, join(path, "hello"), "dir");
-    await assert.rejects(catalog.install("hello", "1.0.0"), /EEXIST/);
-    await assert.rejects(catalog.remove("hello"), /real directory/);
+    await assert.rejects(catalog.install("hello", "1.0.0"), { code: "CORRUPT_INSTALLATION" });
+    await assert.rejects(catalog.remove("hello"), { code: "CORRUPT_INSTALLATION" });
     assert.equal(await readFile(outside, "utf8"), "keep");
   });
 });
